@@ -16,6 +16,9 @@ pub(super) struct Busy {
     spent_us: u64,
     /// Stretches in a row in which frames were left out.
     late: u32,
+    /// Stretches in a row in which this computer had no time for full colour.
+    strained: u32,
+    cpu: Cpu,
     /// The viewers hear that the encoder is the limit.
     pub slow: bool,
     speed: Speed,
@@ -45,10 +48,40 @@ struct Stretch {
     /// The encoder is why frames were left out.
     behind: bool,
     busy: bool,
+    /// Converting and encoding together are why frames were left out, however few there were.
+    short: bool,
 }
 
-/// `spent` encoding `frames` in `took`, of `arrived` from the screen.
-fn stretch(frames: u32, spent: Duration, took: Duration, arrived: u32, fps: u32) -> Stretch {
+/// How busy the whole processor was between two looks.
+#[derive(Default)]
+struct Cpu(Option<(u64, u64)>);
+
+impl Cpu {
+    /// Idle and total ticks from `/proc/stat`.
+    fn read(text: &str) -> Option<(u64, u64)> {
+        let n: Vec<u64> = text.lines().next()?.strip_prefix("cpu ")?.split_whitespace().take(8).filter_map(|n| n.parse().ok()).collect();
+        (n.len() >= 5).then(|| (n[3] + n[4], n.iter().sum()))
+    }
+    /// At least nine tenths used since the last look.
+    fn full(&mut self, text: &str) -> bool {
+        let now = Self::read(text);
+        let before = std::mem::replace(&mut self.0, now);
+        let (Some(a), Some(b)) = (before, now) else { return false };
+        let (idle, all) = (b.0.saturating_sub(a.0), b.1.saturating_sub(a.1));
+        all > 0 && idle * 10 <= all
+    }
+}
+
+/// Full colour starves the rest of the computer: the processor is full, the screen hands over too few
+/// frames, and each one costs at least half the frame time. A video at 24 fps beside a compiler on a
+/// quick computer stays below that half.
+fn starved(full: bool, each: Duration, took: Duration, arrived: u32, fps: u32) -> bool {
+    let all = fps as f64 * took.as_secs_f64();
+    full && (all * 0.2..all * 0.75).contains(&(arrived as f64)) && each * 2 >= Duration::from_secs(1) / fps.max(1)
+}
+
+/// `spent` encoding `frames` in `took`, of `arrived` from the screen, each `converting` before that.
+fn stretch(frames: u32, spent: Duration, converting: Duration, took: Duration, arrived: u32, fps: u32) -> Stretch {
     let interval = Duration::from_secs(1) / fps.max(1);
     let all = fps as f64 * took.as_secs_f64();
     let due = arrived.min(all as u32);
@@ -56,9 +89,10 @@ fn stretch(frames: u32, spent: Duration, took: Duration, arrived: u32, fps: u32)
     let busy = due as f64 >= all * 0.75;
     // Its own time counts too: frames can also go missing before the encoder.
     let behind = busy && frames >= 10 && frames * 100 < due * 85 && each * 10 >= interval * 9;
+    let short = due as f64 >= all * 0.2 && frames >= 10 && frames * 100 < due * 85 && (each + converting) * 10 >= interval * 9;
     // An encoder that works on two pictures at once takes longer for each than it needs per picture.
-    let each = if behind { took / frames } else { each.min(interval * 89 / 100) };
-    Stretch { each, behind, busy }
+    let each = if behind || short { took / frames } else { each.min(interval * 89 / 100) };
+    Stretch { each, behind, busy, short }
 }
 
 /// This stream's name in [`known`]; None on the processor, whose load changes with everything else.
@@ -82,7 +116,8 @@ impl Busy {
 
     /// Another encoder, frame rate or set of lanes: the measuring starts over.
     pub fn restart(&mut self) {
-        (self.since, self.frames, self.spent_us, self.late) = (None, 0, 0, 0);
+        (self.since, self.frames, self.spent_us, self.late, self.strained) = (None, 0, 0, 0, 0);
+        self.cpu = Cpu::default();
     }
 
     /// Full colour changed by hand.
@@ -115,6 +150,7 @@ impl Busy {
         }
         let since = *self.since.get_or_insert_with(|| {
             capture.arrived();
+            capture.converting();
             now
         });
         let took = now.saturating_duration_since(since);
@@ -122,7 +158,11 @@ impl Busy {
             return None;
         }
         let fps = capture.fps();
-        let s = stretch(self.frames, Duration::from_micros(self.spent_us), took, capture.arrived(), fps);
+        let (spent, converting, arrived) = (Duration::from_micros(self.spent_us), capture.converting(), capture.arrived());
+        let s = stretch(self.frames, spent, converting, took, arrived, fps);
+        let full = lane.packed && self.cpu.full(&std::fs::read_to_string("/proc/stat").unwrap_or_default());
+        let starved = self.frames >= 10 && starved(full, spent / self.frames.max(1) + converting, took, arrived, fps);
+        self.strained = if s.short || starved { self.strained + 1 } else { 0 };
         let measured = self.frames >= 10;
         (self.since, self.frames, self.spent_us) = (Some(now), 0, 0);
         self.late = if s.behind { self.late + 1 } else { 0 };
@@ -147,19 +187,25 @@ impl Busy {
             self.slow |= self.late >= 2;
             return None;
         }
-        if self.late >= 2 && lane.packed {
-            self.late = 0;
+        if lane.packed && (self.late >= 2 || self.strained >= 3) {
+            (self.late, self.strained) = (0, 0);
+            if s.short && self.notch == 0 {
+                // The next stream starts without it.
+                if let Some(f) = format(capture, true, capture.preset()) {
+                    known::took(&f, s.each);
+                }
+            }
             self.colour.dropped();
             return Some(Give::Colour);
         }
         let each = if measured { s.each } else { Duration::ZERO };
-        if !lane.packed && self.colour.back(Window { each, busy: s.busy, still: if s.busy { Duration::ZERO } else { took } }, fps, now) {
+        if !lane.packed && self.colour.back(Window { each: if measured { each + converting } else { each }, busy: s.busy, still: if s.busy { Duration::ZERO } else { took } }, fps, now) {
             return Some(Give::ColourBack);
         }
         self.slow |= self.late >= 2;
         let base = self.asked.unwrap_or(capture.size());
         let pace = Now { asked: fps, fps, notch: self.notch, notches: notches_below(base.1).len() as u8, smooth };
-        if let Some(Step::Size(n)) = self.speed.review(Window { each, busy: s.busy, still: Duration::ZERO }, pace, now) {
+        if let Some(Step::Size(n)) = self.speed.review(Window { each, busy: s.busy || s.short, still: Duration::ZERO }, pace, now) {
             let size = notch_size(base.0, base.1, n);
             eprintln!("secpar: encoding takes {:.0} ms a frame at {fps} fps; size step {n}", s.each.as_secs_f64() * 1000.);
             resize(capture, lane, size);
@@ -206,14 +252,42 @@ mod tests {
         let ms = Duration::from_millis;
         let three = Duration::from_secs(3);
         // 25 ms a picture: 40 of 60 frames a second.
-        let s = stretch(120, ms(25) * 120, three, 180, 60);
-        assert_eq!(s, Stretch { each: ms(25), behind: true, busy: true });
+        let s = stretch(120, ms(25) * 120, Duration::ZERO, three, 180, 60);
+        assert_eq!(s, Stretch { each: ms(25), behind: true, busy: true, short: true });
         // Two pictures at once: 30 ms each, but every frame makes it.
-        let s = stretch(178, ms(30) * 178, three, 180, 60);
+        let s = stretch(178, ms(30) * 178, Duration::ZERO, three, 180, 60);
         assert!(!s.behind && s.each < ms(15), "{s:?}");
         // Frames missing from before the encoder, a slow game and a still screen say nothing about it.
-        assert!(!stretch(100, ms(5) * 100, three, 180, 60).behind);
-        assert!(!stretch(90, ms(20) * 90, three, 90, 60).behind);
-        assert!(!stretch(2, ms(40) * 2, three, 3, 60).busy);
+        assert!(!stretch(100, ms(5) * 100, Duration::ZERO, three, 180, 60).behind);
+        assert!(!stretch(90, ms(20) * 90, Duration::ZERO, three, 90, 60).behind);
+        assert!(!stretch(2, ms(40) * 2, Duration::ZERO, three, 3, 60).busy);
+    }
+
+    #[test]
+    fn a_weak_computer_is_short_of_time_at_any_frame_rate() {
+        let ms = Duration::from_millis;
+        let three = Duration::from_secs(3);
+        // 30 a second from the screen, 20 make it: 40 ms of converting, 6 of encoding.
+        let s = stretch(60, ms(6) * 60, ms(40), three, 90, 60);
+        assert!(s.short && !s.behind && !s.busy && s.each == ms(50), "{s:?}");
+        // Every frame makes it, frames go missing for another reason, a screen that hardly moves.
+        assert!(!stretch(88, ms(6) * 88, ms(40), three, 90, 60).short);
+        assert!(!stretch(60, ms(3) * 60, ms(2), three, 90, 60).short);
+        assert!(!stretch(20, ms(6) * 20, ms(40), three, 30, 60).short);
+    }
+
+    #[test]
+    fn full_colour_starves_only_a_computer_it_costs_much() {
+        let (ms, three) = (Duration::from_millis, Duration::from_secs(3));
+        assert!(starved(true, ms(20), three, 80, 60));
+        assert!(!starved(false, ms(20), three, 80, 60));
+        assert!(!starved(true, ms(5), three, 72, 60), "a 24 fps video beside a compiler");
+        assert!(!starved(true, ms(20), three, 30, 60), "a caret");
+        assert!(!starved(true, ms(20), three, 170, 60));
+        let mut cpu = Cpu::default();
+        assert!(!cpu.full("cpu  100 0 100 800 0 0 0 0 0 0\n"), "the first look");
+        assert!(cpu.full("cpu  180 0 115 805 0 0 0 0 0 0\n"));
+        assert!(!cpu.full("cpu  200 0 125 875 0 0 0 0 0 0\n"));
+        assert!(!cpu.full(""));
     }
 }

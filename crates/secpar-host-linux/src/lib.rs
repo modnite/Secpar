@@ -1,4 +1,13 @@
 //! Native hosting engine embedded in the one Secpar Linux desktop app.
+/// Every line of this crate also goes to the hosting log (`hostlog`).
+#[cfg(target_os = "linux")]
+macro_rules! eprintln {
+    ($($line:tt)*) => { $crate::hostlog::line(format_args!($($line)*)) };
+}
+#[cfg(target_os = "linux")]
+pub mod hostlog;
+#[cfg(target_os = "linux")]
+mod power;
 #[cfg(target_os = "linux")]
 pub mod account;
 #[cfg(target_os = "linux")]

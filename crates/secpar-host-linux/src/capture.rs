@@ -3,7 +3,7 @@
 use crate::portal::Portal;
 use gstreamer::{self as gst, prelude::*};
 use gstreamer_app::AppSink;
-use std::{collections::VecDeque, sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering}, Condvar}, time::Duration};
+use std::{collections::VecDeque, sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}, Condvar}, time::Duration};
 
 #[derive(Clone, PartialEq)]
 pub struct VideoOptions {
@@ -248,12 +248,37 @@ fn fit(native: (u32, u32), wanted: (u32, u32)) -> (u32, u32) {
         ((native.1 as f64 * scale) as u32 & !1).max(2),
     )
 }
-/// Counts the frames the screen hands over, to tell a slow encoder from a still screen.
-fn count_arrivals(pipeline: &gst::Pipeline, count: Arc<AtomicU32>) {
-    let Some(pad) = pipeline.by_name("isolate").and_then(|e| e.static_pad("sink")) else { return };
-    pad.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
-        count.fetch_add(1, Ordering::Relaxed);
-        gst::PadProbeReturn::Ok
+/// What reaches the chain, and the time its frames take before the encoder.
+#[derive(Default)]
+struct Arrivals {
+    /// Frames the screen handed over, to tell a slow encoder from a still screen.
+    frames: AtomicU32,
+    /// When the frame being converted left the queue, 0 for none.
+    left: AtomicU64,
+    converted: AtomicU32,
+    converting_us: AtomicU64,
+}
+fn count_arrivals(pipeline: &gst::Pipeline, count: Arc<Arrivals>) {
+    let Some(queue) = pipeline.by_name("isolate") else { return };
+    let probe = |pad: Option<gst::Pad>, f: fn(&Arrivals)| {
+        let count = count.clone();
+        if let Some(pad) = pad {
+            pad.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                f(&count);
+                gst::PadProbeReturn::Ok
+            });
+        }
+    };
+    probe(queue.static_pad("sink"), |c| {
+        c.frames.fetch_add(1, Ordering::Relaxed);
+    });
+    probe(queue.static_pad("src"), |c| c.left.store(crate::now_us(), Ordering::Relaxed));
+    probe(pipeline.by_name("encoder").and_then(|e| e.static_pad("sink")), |c| {
+        let left = c.left.swap(0, Ordering::Relaxed);
+        if left != 0 {
+            c.converting_us.fetch_add(crate::now_us().saturating_sub(left), Ordering::Relaxed);
+            c.converted.fetch_add(1, Ordering::Relaxed);
+        }
     });
 }
 /// The picture size of a packed (4:4:4) stream: explicit, with a width that is a multiple of 4 so
@@ -486,7 +511,7 @@ pub struct Capture {
     /// The pipeline as it was written, see `same_chain`.
     text: String,
     /// Frames from the screen since the last [`Capture::arrived`].
-    arrivals: Arc<AtomicU32>,
+    arrivals: Arc<Arrivals>,
     /// What this capture was built from, so a size change can build the same chain again.
     source: String,
     options: VideoOptions,
@@ -628,7 +653,7 @@ impl Capture {
             claim_live(pipeline.upcast_ref(), "size");
             isolate_source(&pipeline);
             let times = time_encoder(pipeline.by_name("encoder"));
-            let arrivals = Arc::new(AtomicU32::new(0));
+            let arrivals = Arc::new(Arrivals::default());
             count_arrivals(&pipeline, arrivals.clone());
             // Our own PipeWire stream feeds the chain's appsrc (`pwscreen::SOURCE`).
             let screen = match pipeline.by_name("screen").and_then(|e| e.downcast::<gstreamer_app::AppSrc>().ok()) {
@@ -1236,7 +1261,12 @@ impl Capture {
     }
     /// Frames the screen handed over since the last call.
     pub fn arrived(&self) -> u32 {
-        self.arrivals.swap(0, Ordering::Relaxed)
+        self.arrivals.frames.swap(0, Ordering::Relaxed)
+    }
+    /// Time per frame between the queue and the encoder since the last call: the conversion.
+    pub fn converting(&self) -> Duration {
+        let us = self.arrivals.converting_us.swap(0, Ordering::Relaxed);
+        Duration::from_micros(us / self.arrivals.converted.swap(0, Ordering::Relaxed).max(1) as u64)
     }
     /// A new frame rate, or None when the stream could not change (it then runs on as it was). As with
     /// the size, a VA encoder, a packed stream and one converted on the graphics card get a new chain, the
