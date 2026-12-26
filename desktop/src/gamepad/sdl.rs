@@ -13,6 +13,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Starting and stopping parts of SDL is not safe between threads: the gamepad worker, the camera and
+/// Settings' camera list each do it on their own.
+pub(crate) fn turn() -> std::sync::MutexGuard<'static, ()> {
+    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    TURN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 struct Gamepad(NonNull<SDL_Gamepad>);
 
 impl Drop for Gamepad {
@@ -94,6 +101,7 @@ pub struct Sdl {
 
 impl Sdl {
     pub fn open() -> Option<Self> {
+        let _turn = turn();
         // SAFETY: this worker owns the SDL gamepad subsystem. Secpar forwards neutral state without focus.
         unsafe {
             SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, c"1".as_ptr());
@@ -170,6 +178,7 @@ impl Source for Sdl {
 
 impl Drop for Sdl {
     fn drop(&mut self) {
+        let _turn = turn();
         self.pads.clear();
         // SAFETY: balances initialization on the same worker.
         unsafe { SDL_QuitSubSystem(SDL_INIT_GAMEPAD) };
