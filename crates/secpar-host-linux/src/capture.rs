@@ -2122,7 +2122,8 @@ mod tests {
         gst::init().unwrap();
         const W: usize = 1920;
         const H: usize = 1080;
-        const AT: usize = 120;
+        // Between two kept pictures (0, 60, 120): half a second back is what a repair takes on average.
+        const AT: usize = 90;
         // Noise at three scales with hard edges, twice the height so it can move.
         let mut seed = 1u32;
         let mut noise = || { seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223); (seed >> 24) as i32 };

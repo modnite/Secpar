@@ -91,7 +91,7 @@ mod imp {
     }
     impl Default for Set {
         fn default() -> Self {
-            Set { kbps: 8000, buffer_ms: 500, key_int: 600, usage: 0, hevc: false, low_power: false, device: "/dev/dri/renderD128".into() }
+            Set { kbps: 8000, buffer_ms: super::BUFFER_MS, key_int: 600, usage: 0, hevc: false, low_power: false, device: "/dev/dri/renderD128".into() }
         }
     }
     /// What goes out, in this order.
@@ -434,6 +434,10 @@ impl SecparVaEnc {
         self.imp().kept.load(Ordering::Relaxed)
     }
 }
+
+/// What a picture may borrow from the bitrate to come. Measured on two chips: with less, the first second
+/// of a stream is less sharp than GStreamer's, whose own buffer holds no picture back.
+const BUFFER_MS: u32 = 2000;
 
 /// Set when it failed here: GStreamer's encoders from then on, until the host restarts.
 static BROKEN: AtomicBool = AtomicBool::new(false);
