@@ -2177,13 +2177,15 @@ mod tests {
                 for (key, own) in [None].into_iter().chain(ours.into_iter().map(Some)).flat_map(|o| [(false, o), (true, o)]) {
                     let encoder = Encoder { factory: encoder.factory, codec: encoder.codec, raw: encoder.raw, properties: encoder.properties.clone(), own: own.is_some() };
                     let mut tail = encoder_tail(&encoder, &with_bitrate(&encoder, kbps), "encoder");
-                    if let Some(ms) = own.filter(|b| !b.is_empty()) {
+                    // "2000-" is the same without keeping pictures.
+                    let keeps = !own.is_some_and(|b| b.ends_with('-'));
+                    if let Some(ms) = own.map(|b| b.trim_end_matches('-')).filter(|b| !b.is_empty()) {
                         tail = tail.replacen("secparvaenc ", &format!("secparvaenc buffer={ms} "), 1);
                     }
                     let ask = |n: usize, pipe: &gst::Pipeline| {
                         let element = pipe.by_name("encoder").unwrap();
                         match element.downcast::<crate::va_own::SecparVaEnc>() {
-                            Ok(own) if n == 0 => own.keep(true),
+                            Ok(own) if n == 0 => own.keep(keeps),
                             Ok(own) if key && n == AT => own.go_back(),
                             Err(e) if key && n == AT => { restart_group(&e); }
                             _ => {}
@@ -2213,6 +2215,13 @@ mod tests {
                     println!("  loss {key}: {} pictures, {} shown, before {:.2} dB, the next {:.2} {:.2} {:.2} {:.2}, first 10 {:.2}, 30 {:.2}, then {:.2}; {} KB then {:?}, latest by {late:.0} ms", coded.len(), shown.len(),
                         mean(60, AT), mean(AT, AT + 1), mean(AT + 1, AT + 2), mean(AT + 2, AT + 3), mean(AT + 3, AT + 4), mean(AT, AT + 10), mean(AT, AT + 30), mean(AT + 30, 240),
                         coded.get(AT).map_or(0, |c| c.len() / 1000), coded.iter().skip(AT + 1).take(6).map(|c| c.len() / 1000).collect::<Vec<_>>());
+                    let mut free = 0f64;
+                    let slow: Vec<String> = coded.iter().enumerate().filter_map(|(i, c)| {
+                        let at = i as f64 * 1000. / 60.;
+                        free = free.max(at) + c.len() as f64 * 8. / (kbps as f64 * 1.5);
+                        (c.len() as f64 * 8. * 60. > kbps as f64 * 3000. || free - at > 33.).then(|| format!("{i}:{}KB@{:.0}", c.len() / 1000, free - at))
+                    }).collect();
+                    println!("  large or late: {}", slow.join(" "));
                     println!("  seen: first second {:.2} dB, half second before the loss {:.2}, 10 after it {:.2}, 30 {:.2}, 60 {:.2}, then {:.2}", seen(0, 60), seen(60, AT), seen(AT, AT + 10), seen(AT, AT + 30), seen(AT, AT + 60), seen(AT + 60, 240));
                 }
             }

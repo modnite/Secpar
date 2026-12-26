@@ -459,6 +459,10 @@ pub fn fits(factory: &str) -> bool {
     if BROKEN.load(Ordering::Relaxed) || forced.as_deref() == Some("gstreamer") || !crate::gpus::intel(factory) || std::env::var("SECPAR_ENCODER_PROPS").is_ok_and(|p| !p.trim().is_empty()) {
         return false;
     }
+    // In normal HEVC a stream starts better with GStreamer's.
+    if factory == "vah265enc" && forced.as_deref() != Some("own") {
+        return false;
+    }
     static TRIALS: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
     let mut trials = TRIALS.lock().unwrap();
     if let Some((_, good)) = trials.iter().find(|(f, _)| f == factory) {
