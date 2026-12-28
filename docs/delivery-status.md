@@ -1789,3 +1789,11 @@ generated pictures, at 4, 8 and 16 Mbps, on a link 1.5 times as fast as the stre
   at 4 Mbps on the UHD 730, and in low power H.264 one picture up to 20 ms later in 4 of 30 cases.
 
 HEVC stays with GStreamer's encoder. Not tried in a stream on a real desktop yet.
+
+## Friends who dropped without a close (December 28)
+
+A friend whose connection went silent stayed connected on the host, and was refused with "You are already
+connected to this PC." The 30 second limit started over every second. It holds now, the same device takes
+its old seat over at once, and the host log says when a friend connects, drops or is refused.
+
+Checked with unit tests on the shared host code. Not tried with a real dropped connection yet.

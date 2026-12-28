@@ -16,7 +16,7 @@ What a client does to use a friend's computer. The host side is in `docs/friends
 | Code | Meaning |
 | --- | --- |
 | `guest_refused` | Bad or used grant, friend removed, friends switched off |
-| `busy` | Three friends are already connected, or the owner is using the PC |
+| `busy` | Three friends are already connected, or this friend is already connected from another device |
 | `locked` | The PC is locked |
 | `forbidden` | A message the grant does not allow. The session stays open |
 | `guest_ended` | The host ended the session. `msg` says why |

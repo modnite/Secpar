@@ -184,6 +184,8 @@ pub trait Handlers: Send + Sync + 'static {
     }
     /// A friend whose stream was kept didn't come back, or may not: ends the stream.
     fn guest_gone(&self, _guest: &str) {}
+    /// A line for the host's own log.
+    fn log(&self, _line: &str) {}
 }
 
 #[derive(Debug, Clone, PartialEq)]

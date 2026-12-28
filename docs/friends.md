@@ -41,7 +41,7 @@ Windows and Linux hosts share this code and both accept friend sessions. See `do
 
 ## Friends on a host
 
-Up to three friends can be connected at once. One friend holds one seat. A fourth friend gets `busy` and can try again when a seat opens. Friends share the PC's three streaming slots with the owner's devices.
+Up to three friends can be connected at once. One friend holds one seat. The same device connecting again takes its old seat over, and a device that says nothing for 30 seconds (60 on Linux) loses it. A fourth friend gets `busy` and can try again when a seat opens. Friends share the PC's three streaming slots with the owner's devices.
 
 The owner wins. When the owner starts a stream, every friend is disconnected. A friend cannot start a stream while the owner streams.
 

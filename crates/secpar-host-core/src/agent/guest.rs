@@ -152,6 +152,15 @@ impl GuestState {
             gate.close_because(reason);
         }
     }
+    /// Ends what this friend's device left behind when it connects again (`Gate::replaces`).
+    pub fn replace(&self, guest: &str, new: &Gate) -> bool {
+        let mut any = false;
+        for (_, gate) in self.sessions.lock().unwrap().iter().filter(|(g, old)| g == guest && new.replaces(old)) {
+            gate.close_because("replaced");
+            any = true;
+        }
+        any
+    }
     /// Ends previews and streams kept for a friend who is away to make room: all of this friend's own, or one of anybody's when `guest` is None.
     /// Only a real connection takes the place of a kept stream (`kept_too`). True when one was ended.
     pub fn evict_idle(&self, guest: Option<&str>, kept_too: bool) -> bool {
@@ -174,6 +183,11 @@ impl GuestState {
             }
         }
     }
+}
+
+/// How the host log names a friend: the start of the account id, never the username.
+pub(crate) fn log(ctx: &Ctx, guest: &str, what: &str) {
+    ctx.handlers.log(&format!("friend {}: {what}", guest.get(..8).unwrap_or(guest)));
 }
 
 /// Keeps a friend's stream for a while after its control connection dropped.
@@ -243,6 +257,7 @@ impl Link {
         ctx.guest.sessions.lock().unwrap().push((pass.guest.clone(), pass.gate.clone()));
         pass.gate.set_handle(&pass.handle);
         if !pass.gate.is_preview() && pass.gate.announce_once() {
+            log(&ctx, &pass.guest, "connected");
             let _ = ctx.events.send(Event::GuestConnected { guest: pass.guest.clone(), handle: pass.handle.clone(), device: pass.gate.device() });
         }
         let gate = pass.gate.clone();
@@ -264,6 +279,7 @@ impl Drop for Link {
         self.watcher.abort();
         self.ctx.guest.sessions.lock().unwrap().retain(|(_, g)| !g.same(&self.gate));
         if self.gate.was_announced() {
+            log(&self.ctx, &self.guest, &format!("session over ({})", self.gate.reason()));
             let _ = self.ctx.events.send(Event::GuestDisconnected { guest: self.guest.clone() });
         }
     }
@@ -423,6 +439,7 @@ impl Session for Filtered {
             *audio = *audio && self.gate.has("audio");
             self.gate.mark_streaming();
             if self.gate.announce_once() {
+                log(&self.ctx, &self.guest_id, "connected");
                 let _ = self.ctx.events.send(Event::GuestConnected { guest: self.guest_id.clone(), handle: self.gate.handle(), device: self.gate.device() });
             }
         }
@@ -507,6 +524,16 @@ mod tests {
         ] {
             assert!(matches!(verdict(&m, &g), Verdict::Deny), "{}", m.t());
         }
+    }
+
+    #[test]
+    fn a_device_replaces_its_own_stream_but_not_with_a_files_window() {
+        let named = |perms: &[&str], device: &str| { let g = gate(perms, "full"); g.set_device(device); g };
+        let old = named(&["view", "keyboard"], "Laptop");
+        assert!(named(&["view"], "Laptop").replaces(&old));
+        assert!(!named(&["files"], "Laptop").replaces(&old));
+        assert!(!named(&["view"], "Desktop").replaces(&old));
+        assert!(!named(&["view"], "").replaces(&named(&["view"], "")), "an older app doesn't say its name");
     }
 
     #[test]

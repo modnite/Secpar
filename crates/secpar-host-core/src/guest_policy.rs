@@ -189,6 +189,12 @@ impl Gate {
     pub fn device(&self) -> String {
         self.0.device.lock().unwrap().clone()
     }
+    /// The same device opening the same kind of session again. It has one of each, so the older one
+    /// is left over. Files opened beside a running stream are another kind and don't end it.
+    pub fn replaces(&self, older: &Gate) -> bool {
+        let (device, view) = (self.device(), |g: &Gate| g.permissions().contains("view"));
+        !device.is_empty() && device == older.device() && view(self) == view(older)
+    }
     /// The friend started a stream, so this is more than a preview.
     pub fn mark_streaming(&self) {
         self.0.streaming.store(true, Ordering::SeqCst);
@@ -234,7 +240,7 @@ impl Gate {
         self.0.open.store(false, Ordering::SeqCst);
         self.0.closed.notify_waiters();
     }
-    /// Closes with the first reason given: ended, owner, locked, offline or revoked.
+    /// Closes with the first reason given: ended, owner, locked, offline, revoked or replaced.
     pub fn close_because(&self, reason: &'static str) {
         if self.is_open() {
             *self.0.reason.lock().unwrap() = reason;

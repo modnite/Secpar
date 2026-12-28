@@ -246,10 +246,11 @@ async fn answered_path_tests_do_not_hide_a_dead_path() {
 }
 
 /// Two relayed ways to the computer: the first to answer gets the stream, and the clearly shorter one
-/// takes it over.
+/// takes it over. That takes five answered rounds in a row, a second apart, and one late answer starts
+/// them over: on a busy machine 8 s was too short for a second try.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_relayed_stream_moves_to_the_shorter_way() {
-    tokio::time::timeout(Duration::from_secs(12), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let rcgen::CertifiedKey { cert, signing_key } = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let pin: [u8; 32] = ring::digest::digest(&ring::digest::SHA256, cert.der()).as_ref().try_into().unwrap();
@@ -306,7 +307,7 @@ async fn a_relayed_stream_moves_to_the_shorter_way() {
         let (ev_tx, mut ev_rx) = mpsc::channel(8);
         tokio::spawn(async move { while ev_rx.recv().await.is_some() {} });
         let client = tokio::spawn(session::run(c, Options { discover_public: false, ..Default::default() }, rx, ev_tx));
-        let ws = tokio::time::timeout(Duration::from_secs(8), server).await.expect("the client stayed on the longer way").unwrap();
+        let ws = tokio::time::timeout(Duration::from_secs(25), server).await.expect("the client stayed on the longer way").unwrap();
         tx.send(Command::Stop).await.unwrap();
         drop(ws);
         let _ = client.await.unwrap();
