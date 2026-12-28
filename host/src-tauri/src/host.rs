@@ -160,6 +160,10 @@ impl Handlers for Host {
             std::thread::spawn(move || p.end());
         }
     }
+
+    fn log(&self, line: &str) {
+        crate::log::line(line);
+    }
 }
 
 /// The name a friend's streams and controllers go by.

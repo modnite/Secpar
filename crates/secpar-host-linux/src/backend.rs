@@ -600,6 +600,9 @@ impl Handlers for Backend {
             std::thread::spawn(move || p.end());
         }
     }
+    fn log(&self, line: &str) {
+        eprintln!("secpar: {line}");
+    }
 }
 impl Backend {
     fn build(&self, device: &str, out: Outbox, gate: Option<Gate>) -> Box<dyn Session> {

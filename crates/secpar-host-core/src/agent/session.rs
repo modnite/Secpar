@@ -210,10 +210,11 @@ pub(crate) async fn serve(mut inc: impl Rx, mut ws: impl Tx, ctx: Arc<Ctx>, loca
                 Err(code) => return fail(&mut ws, code, "this device is not paired").await,
             }
         }
-        Some(ClientMsg::Guest { grant, device, keep, back }) => match admit_or_return(&ctx, &grant, &back).await {
+        Some(ClientMsg::Guest { grant, device, keep, back }) => match admit_or_return(&ctx, &grant, &back, &device).await {
             Ok((adm, pass, link)) => {
-                if link.is_none() {
-                    pass.gate.set_device(&device);
+                if link.is_some() {
+                    guest::log(&ctx, &pass.guest, "connection is back");
+                } else {
                     if keep {
                         pass.gate.may_return(base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, crate::files::random_id()));
                     }
@@ -273,8 +274,13 @@ pub(crate) async fn serve(mut inc: impl Rx, mut ws: impl Tx, ctx: Arc<Ctx>, loca
     let mut access = None;
     let mut access_tick = tokio::time::interval(std::time::Duration::from_secs(1));
     let owner = guest.as_ref().map(|(adm, _)| adm.clone());
-    loop {
+    // Kept outside the loop: every other branch starts `next_frame` over, and its limit with it. A
+    // friend who dropped without a close stayed connected for as long as the access tick ran.
+    let mut heard = tokio::time::Instant::now();
+    let why = loop {
         tokio::select! {
+            // The desktop app's previews of a friend's computer never ping. They give way to anyone anyway.
+            _ = tokio::time::sleep_until(heard + ctx.idle), if gate.as_ref().is_none_or(|g| !g.is_preview()) => break "nothing heard",
             _ = access_tick.tick(), if gate.is_some() => {
                 let g = gate.as_ref().unwrap();
                 let now = access_of(g);
@@ -288,18 +294,19 @@ pub(crate) async fn serve(mut inc: impl Rx, mut ws: impl Tx, ctx: Arc<Ctx>, loca
                         if before && !after { off.push(name.to_string()) } else if !before && after { on.push(name.to_string()) }
                     }
                     let by = match &owner { Some(adm) => adm.owner_handle().await, None => String::new() };
-                    if !send(&mut ws, &ServerMsg::Access { off, on, by }).await { break }
+                    if !send(&mut ws, &ServerMsg::Access { off, on, by }).await { break "write failed" }
                 }
             },
             _ = async { gate.as_ref().unwrap().closed().await }, if gate.is_some() => {
                 let reason = gate.as_ref().unwrap().reason();
                 fail(&mut ws, "guest_ended", guest_reason(reason)).await;
-                break;
+                break "ended here";
             },
-            _ = async { gate.as_ref().unwrap().left().await }, if gate.is_some() => break,
+            _ = async { gate.as_ref().unwrap().left().await }, if gate.is_some() => break "came back on another connection",
             f = next_frame(&mut inc, ctx.idle) => {
+                heard = tokio::time::Instant::now();
                 let reply = match f {
-                    None => break,
+                    None => break "connection closed",
                     Some(Frame::Other) => None,
                     Some(Frame::Bin(b)) => session.on_binary(&b),
                     // Unknown types and malformed messages are ignored, per protocol.
@@ -321,24 +328,24 @@ pub(crate) async fn serve(mut inc: impl Rx, mut ws: impl Tx, ctx: Arc<Ctx>, loca
                     },
                 };
                 if let Some(r) = reply {
-                    if !send(&mut ws, &r).await { break }
+                    if !send(&mut ws, &r).await { break "write failed" }
                 }
             },
             Some(b) = bin_rx.recv() => match b {
                 Bin::Frame(b) => {
                     // A leading 0x02 is a thumbnail (view). Everything else is file data.
                     if gate.as_ref().is_some_and(|g| if b.first() == Some(&2) { !g.view() } else { !g.has("files") }) { continue }
-                    if ws.send(Message::binary(b)).await.is_err() { break }
+                    if ws.send(Message::binary(b)).await.is_err() { break "write failed" }
                 }
                 Bin::Then(m) => {
                     if gate.as_ref().is_some_and(|g| !guest::out_allowed(&m, g)) { continue }
-                    if !send(&mut ws, &m).await { break }
+                    if !send(&mut ws, &m).await { break "write failed" }
                 }
             },
             o = rx.recv() => match o {
                 Some(Out::Msg(m)) => {
                     if gate.as_ref().is_some_and(|g| !guest::out_allowed(&m, g)) { continue }
-                    if !send(&mut ws, &m).await { break }
+                    if !send(&mut ws, &m).await { break "write failed" }
                 }
                 Some(Out::Close(code)) => {
                     // `disconnected`: the owner ended this device's session on the host on purpose.
@@ -346,11 +353,14 @@ pub(crate) async fn serve(mut inc: impl Rx, mut ws: impl Tx, ctx: Arc<Ctx>, loca
                     // Clients match these words to tell a kick from a drop (secpar_client::session::kicked).
                     let msg = if code == "disconnected" { "Disconnected on the host PC" } else { "This device was removed on the host PC" };
                     fail(&mut ws, code, msg).await;
-                    break
+                    break "ended here"
                 }
-                None => break,
+                None => break "ended here",
             },
         }
+    };
+    if let Some((_, pass)) = guest.as_ref().filter(|(_, p)| !p.gate.is_preview()) {
+        guest::log(&ctx, &pass.guest, &format!("connection over, {why}"));
     }
     drop(registration);
     // A friend's stream waits a few seconds for its control connection, as the owner's does. A gate
@@ -370,9 +380,9 @@ pub(crate) async fn serve(mut inc: impl Rx, mut ws: impl Tx, ctx: Arc<Ctx>, loca
 type Admitted = (Arc<guest::GuestAdmission>, guest::Pass, Option<Link>);
 
 /// A friend with a new grant, or one coming back to a stream that was kept.
-async fn admit_or_return(ctx: &Arc<Ctx>, grant: &str, back: &str) -> Result<Admitted, (&'static str, String)> {
+async fn admit_or_return(ctx: &Arc<Ctx>, grant: &str, back: &str, device: &str) -> Result<Admitted, (&'static str, String)> {
     if back.is_empty() {
-        return admit_guest(ctx, grant).await.map(|(adm, pass)| (adm, pass, None));
+        return admit_guest(ctx, grant, device).await.map(|(adm, pass)| (adm, pass, None));
     }
     match guest::returning(ctx, back).await {
         Some(k) => Ok((k.admission, k.pass, Some(k.link))),
@@ -382,7 +392,7 @@ async fn admit_or_return(ctx: &Arc<Ctx>, grant: &str, back: &str) -> Result<Admi
 
 /// Every online and local check for a friend, then consumes the grant. Order matters: the grant
 /// is spent only after the busy and lock checks, so a refused attempt can be retried.
-async fn admit_guest(ctx: &Arc<Ctx>, grant: &str) -> Result<(Arc<guest::GuestAdmission>, guest::Pass), (&'static str, String)> {
+async fn admit_guest(ctx: &Arc<Ctx>, grant: &str, device: &str) -> Result<(Arc<guest::GuestAdmission>, guest::Pass), (&'static str, String)> {
     let refuse = |code, msg: &str| Err((code, msg.to_string()));
     let Some(adm) = ctx.handlers.guests() else {
         return refuse("guest_refused", "This PC does not accept friends yet.");
@@ -394,15 +404,25 @@ async fn admit_guest(ctx: &Arc<Ctx>, grant: &str) -> Result<(Arc<guest::GuestAdm
         Ok(pass) => pass,
         Err(e) => return refuse("guest_refused", &e),
     };
+    pass.gate.set_device(device);
+    let real = !pass.gate.is_preview();
+    // Card previews are refused all the time beside a stream, so they aren't logged.
+    let refuse = |code, msg: &str| {
+        if real {
+            guest::log(ctx, &pass.guest, &format!("refused, {msg}"));
+        }
+        Err((code, msg.to_string()))
+    };
     if ctx.handlers.guest_locked() {
         return refuse("locked", "This PC is locked.");
     }
     // A card preview gives way to a real connection, of the same friend or of another.
-    // So does a stream kept for a friend who is away, but only to a real connection.
-    let real = !pass.gate.is_preview();
+    // So does a stream kept for a friend who is away, but only to a real connection. And so does
+    // what the same device left behind, which may look connected until it has been silent for `idle`.
     let mut evicted = false;
     if ctx.guest.has(&pass.guest) {
-        if !ctx.guest.evict_idle(Some(&pass.guest), real) {
+        let replaced = real && ctx.guest.replace(&pass.guest, &pass.gate);
+        if !ctx.guest.evict_idle(Some(&pass.guest), real) && !replaced {
             return refuse("busy", "You are already connected to this PC.");
         }
         evicted = true;
@@ -484,6 +504,7 @@ mod guest_tests {
         locked: AtomicBool,
         gates: Mutex<Vec<Gate>>,
         gone: Mutex<Vec<String>>,
+        log: Mutex<Vec<String>>,
     }
     impl Handlers for Host {
         fn pc_info(&self) -> BoxFut<PcInfo> {
@@ -511,6 +532,9 @@ mod guest_tests {
         fn guest_gone(&self, guest: &str) {
             self.gone.lock().unwrap().push(guest.into());
         }
+        fn log(&self, line: &str) {
+            self.log.lock().unwrap().push(line.into());
+        }
     }
 
     struct Rig {
@@ -529,7 +553,7 @@ mod guest_tests {
         let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
         let account = crate::account::Account::linked_for_test(&server.uri());
         let admission = guest::GuestAdmission::with_timing(account, Duration::from_millis(20), Duration::from_millis(60));
-        let host = Arc::new(Host { admission, seen: Default::default(), locked: AtomicBool::new(false), gates: Default::default(), gone: Default::default() });
+        let host = Arc::new(Host { admission, seen: Default::default(), locked: AtomicBool::new(false), gates: Default::default(), gone: Default::default(), log: Default::default() });
         let ctx = Arc::new(Ctx {
             store: Arc::new(Mutex::new(Store)),
             relay_url: None,
@@ -907,6 +931,77 @@ mod guest_tests {
         assert!(matches!(events.try_recv(), Ok(Event::GuestConnected { handle, .. }) if handle == "friend0"));
         assert!(events.try_recv().is_err());
         assert!(!gate.is_preview());
+    }
+
+    /// Friend 0 again with another request, from `device`.
+    async fn connects_again(r: &Rig, perms: &[&str], device: &str) -> (Conn, serde_json::Value) {
+        let id = format!("00000000-0000-4000-8000-0000000000d{}", perms.len());
+        Mock::given(method("GET")).and(path(format!("/v1/host/requests/{id}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!(
+                {"id":id,"guest":guest_id(0),"approved":perms,"state":"claimed","expires":1,"active":true})))
+            .mount(&r.server).await;
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let (grant, _) = signed(|_, c| {
+            c["sub"] = guest_id(0).into();
+            c["jti"] = id.clone().into();
+            c["aud"] = COMPUTER.into();
+            c["iat"] = now.into();
+            c["exp"] = (now + 30).into();
+            c["permissions"] = serde_json::json!(perms);
+        });
+        let mut c = connect(&r.ctx);
+        c.say(serde_json::json!({"t":"guest","grant":grant,"device":device,"keep":true})).await;
+        let answer = c.next().await.unwrap();
+        (c, answer)
+    }
+
+    #[tokio::test]
+    async fn a_silent_friend_gives_the_seat_back_and_one_who_pings_keeps_it() {
+        let mut r = rig("full", "always", true).await;
+        Arc::get_mut(&mut r.ctx).unwrap().idle = Duration::from_secs(2);
+        let mut c = connect(&r.ctx);
+        c.say(serde_json::json!({"t":"guest","grant":token()})).await;
+        assert_eq!(c.next().await.unwrap()["t"], "welcome");
+        for _ in 0..4 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            c.say(serde_json::json!({"t":"ping"})).await;
+        }
+        assert!(r.ctx.guest.has(&guest_id(0)));
+        // Silent from here, and never closed.
+        tokio::time::sleep(Duration::from_millis(3500)).await;
+        assert!(!r.ctx.guest.any());
+        assert!(r.host.log.lock().unwrap().iter().any(|l| l == "friend 00000000: connection over, nothing heard"));
+    }
+
+    #[tokio::test]
+    async fn a_silent_preview_stays() {
+        let mut r = rig("full", "always", true).await;
+        Arc::get_mut(&mut r.ctx).unwrap().idle = Duration::from_secs(2);
+        let (_preview, welcome) = connects_again(&r, &["view"], "Laptop").await;
+        assert_eq!(welcome["t"], "welcome");
+        tokio::time::sleep(Duration::from_millis(3500)).await;
+        assert!(r.ctx.guest.has(&guest_id(0)));
+    }
+
+    #[tokio::test]
+    async fn the_same_device_takes_over_what_it_left_behind() {
+        let r = rig("full", "always", true).await;
+        let mut old = connect(&r.ctx);
+        old.say(serde_json::json!({"t":"guest","grant":token(),"device":"Laptop","keep":true})).await;
+        assert_eq!(old.next().await.unwrap()["t"], "welcome");
+        // Another device of the friend, and a card preview, leave it alone.
+        let (_other, refused) = connects_again(&r, &["keyboard", "view"], "Desktop").await;
+        assert_eq!(refused["msg"], "You are already connected to this PC.");
+        let (_preview, refused) = connects_again(&r, &["view"], "Laptop").await;
+        assert_eq!(refused["code"], "busy");
+        let (_new, welcome) = connects_again(&r, &["keyboard", "view"], "Laptop").await;
+        assert_eq!(welcome["t"], "welcome");
+        assert_eq!(r.ctx.guest.count(), 1);
+        assert_eq!(old.next().await.unwrap()["code"], "guest_ended");
+        let log = r.host.log.lock().unwrap().clone();
+        assert!(log.iter().any(|l| l == "friend 00000000: refused, You are already connected to this PC."));
+        assert!(log.iter().any(|l| l == "friend 00000000: session over (replaced)"));
+        assert_eq!(log.iter().filter(|l| l.ends_with(": connected")).count(), 2);
     }
 
     #[tokio::test]
