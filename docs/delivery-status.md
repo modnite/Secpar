@@ -1812,7 +1812,7 @@ how late its release was. Not tried over a real bad link yet.
 
 ## 2026-12-30: 4.4.4
 
-PRs 187 to 210, built from 46dcd9c4 for Windows, Linux and Android (version code 676). Mac stays on 4.4.2.
+PRs 187 to 210, built from 26017819 for Windows, Linux and Android (version code 676). Mac stays on 4.4.2.
 
 The owner chose to publish without comparing it with 4.4.3, without a whole stream from the Intel Linux
 laptop, and without running the finished Quick Sync code of PR 198 on the 8th gen Intel laptop. Also not
