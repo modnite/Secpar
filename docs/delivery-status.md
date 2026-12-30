@@ -1809,3 +1809,13 @@ In a simulation with 136 ms each way, a tap whose release got stuck typed 5 lett
 getting through, 18 with 700 ms and 42 with 1.5 s before, and one now. A key really held for 3 s types as
 many letters as before, also with one packet in ten lost. The host log says when a key stopped repeating and
 how late its release was. Not tried over a real bad link yet.
+
+## 2026-12-30: 4.4.4
+
+PRs 187 to 210, built from 46dcd9c4 for Windows, Linux and Android (version code 676). Mac stays on 4.4.2.
+
+The owner chose to publish without comparing it with 4.4.3, without a whole stream from the Intel Linux
+laptop, and without running the finished Quick Sync code of PR 198 on the 8th gen Intel laptop. Also not
+tried on real devices: the Android keyboard on a phone (PR 209), the stuck key fix on a bad link (PR 210),
+the path changes of PR 192, the tray menu on Windows 11 (PR 201). Known and accepted: H.264 on Intel Linux
+hosts is softer at 4 and 8 Mbps in the scenes listed in PR 200.
