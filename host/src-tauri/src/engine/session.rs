@@ -506,6 +506,14 @@ impl Held {
         }
     }
 
+    /// The press of the newest key held, to say again that it is.
+    fn still(&self) -> Option<ClientMsg> {
+        self.0.iter().rev().find_map(|up| match up {
+            ClientMsg::Key { vk, .. } => Some(ClientMsg::Key { vk: *vk, down: true, pos: None }),
+            _ => None,
+        })
+    }
+
     fn release(&mut self) -> Vec<ClientMsg> {
         std::mem::take(&mut self.0)
     }
@@ -521,6 +529,8 @@ pub fn control(sh: &Shared, input: &mut dyn FnMut(ClientMsg), br: &mut Bitrate, 
     let mut rtt_ms = 0u16;
     let mut dedup = Dedup::default();
     let mut held = Held::default();
+    let mut word = secpar_host_core::word::Word::default();
+    let mut said = Instant::now();
     let (mut input_pkts, mut input_log) = (0u64, Instant::now());
     let (mut resent, mut resent_log) = (0u64, Instant::now());
     let mut buf = [0u8; 2048];
@@ -577,6 +587,7 @@ pub fn control(sh: &Shared, input: &mut dyn FnMut(ClientMsg), br: &mut Bitrate, 
             sh.idr.store(true, Ordering::Relaxed);
         }
         up.on_packet(h.seq, h.flags & secpar_stream::header::PATH_TEST != 0);
+        let holding = if h.typ == Type::Input { word.input(&p) } else { word.other() };
         match h.typ {
             Type::Probe if p.len() >= 16 && h.flags & secpar_stream::header::PATH_TEST != 0 => {
                 // A client timing another path: answer there, the stream stays put.
@@ -724,6 +735,13 @@ pub fn control(sh: &Shared, input: &mut dyn FnMut(ClientMsg), br: &mut Bitrate, 
             }
             Type::Bye => break,
             _ => {}
+        }
+        // After the packet's own events: a release in it comes first.
+        if holding && said.elapsed() >= Duration::from_millis(30) {
+            if let Some(key) = held.still() {
+                said = Instant::now();
+                input(key);
+            }
         }
     }
     sh.stop.store(true, Ordering::Relaxed);

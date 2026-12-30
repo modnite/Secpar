@@ -333,7 +333,7 @@ impl HostSession {
     /// Input arriving over PRS: the same handling as the agent's, on the stream's thread.
     fn stream_input(&self) -> crate::engine::session::InputSink {
         let pads = self.pads.clone();
-        let mut inp = input::Input::with_rect(input::SendInputEmitter, self.rect.clone());
+        let mut inp = input::Input::with_rect(input::SendInputEmitter, self.rect.clone()).while_heard();
         let gate = self.gate.clone();
         let mut checked = None;
         let mut pad_results = [None; pad::MAX_CONTROLLERS];

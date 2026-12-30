@@ -53,4 +53,22 @@ class InputSenderTest {
         assertNull(s.onAnswer(answer(1), 1_000_000))
         assertNull(s.onAnswer(answer(0), 1_500_000))
     }
+
+    @Test fun aHeldKeyIsSaidToBeHeldUntilItComesUp() {
+        val s = InputSender()
+        s.payload(ev("""{"t":"key","vk":65,"down":true}"""), 0)
+        s.onAnswer(answer(1), 1_000)
+        val sent = (1..2000).filter { s.due(it * 1000L) != null }
+        assertEquals(50, sent.zipWithNext { a, b -> b - a }.max())
+        s.payload(ev("""{"t":"key","vk":65,"down":false}"""), 2_000_000)
+        s.onAnswer(answer(2), 2_001_000)
+        assertEquals(0, (2002..5000).count { s.due(it * 1000L) != null })
+    }
+
+    @Test fun aReleaseTheHostLacksGoesOutTenTimesASecond() {
+        val s = InputSender()
+        s.payload(up, 0)
+        s.onAnswer(answer(0), 1_000)
+        assertEquals(4 + 10, (1..1300).count { s.due(it * 1000L) != null })
+    }
 }
