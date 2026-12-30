@@ -20,6 +20,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.test.core.app.ActivityScenario
 import com.github.takahirom.roborazzi.captureScreenRoboImage
+import com.pcremote.modes.RemoteBody
 import com.pcremote.account.*
 import com.pcremote.home.*
 import com.pcremote.nav.Mode
@@ -385,7 +386,12 @@ class ScreensRenderTest {
         "stress-switching-closed" to overlay(menu = false, perf = false, screens = 1, others = PCS17, switching = "Connecting to $LONG…"),
         "stress-note" to overlay(menu = false, perf = true, note = "Could not connect to $LONG"),
         "stress-resize" to overlay(menu = false, perf = false) { resizeNotice = true },
-        "stress-keyboard" to overlay(menu = false, perf = true) { keyboardOpen = true },
+        // Put away with Back, then on screen (the block stands for the phone's own keyboard), with Ctrl on for one key and Shift locked.
+        "keys-away" to overlay(menu = false, perf = false) { tapKeyboard(); imeChanged(true); imeChanged(false) },
+        "keys-up" to { Column(Modifier.fillMaxSize()) {
+            Box(Modifier.weight(1f)) { overlay(menu = false, perf = true) { tapKeyboard(); imeChanged(true); bar.tap(com.pcremote.stream.Mod.CTRL, 0); bar.tap(com.pcremote.stream.Mod.SHIFT, 0); bar.tap(com.pcremote.stream.Mod.SHIFT, 100) }() }
+            Box(Modifier.fillMaxWidth().weight(1f).background(Color(0xFF2B2F36)), contentAlignment = androidx.compose.ui.Alignment.Center) { androidx.compose.material3.Text("Phone keyboard", color = Color(0xFF9AA3AF)) }
+        } },
         "stress-quality" to overlay(menu = false, perf = true, open = com.pcremote.stream.MenuPage.RESOLUTION, x = 90),
         "stress-sound" to overlay(menu = false, perf = true, open = com.pcremote.stream.MenuPage.AUDIO, x = 150),
         "stress-more" to overlay(menu = false, perf = true, open = com.pcremote.stream.MenuPage.MORE, x = 400),
@@ -404,6 +410,7 @@ class ScreensRenderTest {
         "files-transfers-empty" to transfers(false),
         "mode-gone" to { com.pcremote.modes.ModeScaffold(com.pcremote.R.string.pcr_mode_files, null, {}) {} },
         "mode-remote" to { com.pcremote.modes.RemoteScreen("none") {} },
+        "keys-remote" to { Column(Modifier.fillMaxSize().background(com.pcremote.ui.theme.LocalMidnight.current.bg)) { RemoteBody {} } },
         "mode-pad" to { com.pcremote.modes.PadScreen("none") {} },
         "mode-pad-list" to { com.pcremote.ui.components.ReviewHint.open = "pad-layouts"; com.pcremote.modes.PadScreen("none") {} },
         "mode-sheet-failed" to { com.pcremote.ui.theme.MidnightTheme(dark = true) { Column(Modifier.background(Color(0xFF0B0F14)).padding(12.dp).fillMaxWidth(0.4f)) { com.pcremote.modes.FailedTransfer(com.pcremote.modes.Transfer("a", "$LONG.mkv", true, 9, 3, com.pcremote.modes.Transfer.Status.FAILED)) {} } } },

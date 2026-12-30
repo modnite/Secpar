@@ -52,7 +52,7 @@ import com.pcremote.agent.AgentState
 import com.pcremote.agent.Msg
 import com.pcremote.modes.KeepScreenOn
 import com.pcremote.modes.TrackpadModel
-import com.pcremote.modes.TypingField
+import com.pcremote.modes.KeyInput
 import com.pcremote.ui.components.PING_HISTORY
 import com.pcremote.modes.rememberAgentSession
 import com.pcremote.modes.toMsg
@@ -299,6 +299,9 @@ fun StreamScreen(
         onPicture()
     }
     val zoom = remember { ZoomPan() }
+    @OptIn(ExperimentalLayoutApi::class)
+    val imeShown = WindowInsets.isImeVisible
+    LaunchedEffect(imeShown, toolbar.keyboardOpen) { toolbar.imeChanged(imeShown) }
     // What mobile data or heat take off the settings, on the running stream. True when it changes something.
     var onMobile by remember { mutableStateOf<Boolean?>(null) }
     fun followLimits(): Boolean {
@@ -589,7 +592,7 @@ fun StreamScreen(
             override fun shortcut(s: Shortcut) = s.events().forEach { send(it.toMsg()) }
             override fun captureMouse() { capture.setUiOpen(false); capture.setRequested(true) }
             override fun pictureInPicture() { activity?.enterStreamPip() }
-            override fun keyboard() { toolbar.keyboardOpen = !toolbar.keyboardOpen }
+            override fun keyboard() = toolbar.tapKeyboard()
             override fun setTrackpad(on: Boolean) { toolbar.trackpad = on }
             override fun disconnect() = onBack()
             override fun switchComputer(id: String) { switchNow?.pick?.invoke(id) }
@@ -885,15 +888,13 @@ fun StreamScreen(
         val locked by session.conn.locked.collectAsState()
         val unlock = com.pcremote.modes.rememberUnlocker(pcId, session::send, session.conn.incoming)
         val canUnlock = (agent as? com.pcremote.agent.AgentState.Online)?.caps?.contains("unlock") == true
-        androidx.compose.animation.AnimatedVisibility(!inPip && locked && canUnlock && streaming != null, Modifier.align(Alignment.BottomCenter).padding(bottom = 28.dp)) {
+        androidx.compose.animation.AnimatedVisibility(!inPip && locked && canUnlock && streaming != null && !toolbar.keyboardOpen, Modifier.align(Alignment.BottomCenter).padding(bottom = 28.dp)) {
             com.pcremote.ui.components.PrimaryButton(androidx.compose.ui.res.stringResource(R.string.pcr_unlock_fp), unlock,
                 icon = R.drawable.lucide_fingerprint)
         }
         if (!inPip) com.pcremote.modes.NearbyAskBanner(session.conn, Modifier.align(Alignment.TopCenter).padding(top = 56.dp, start = 12.dp, end = 12.dp))
         if (!inPip && toolbar.keyboardOpen && streaming != null) {
-            Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth()) {
-                TypingField(send, toolbar.bar, overStream = true) { toolbar.barTick++ }
-            }
+            KeyInput(send, toolbar.bar, toolbar.imeAsk, desktop)
         }
         val failure = (ui as? StreamUi.Failed) ?: lost
         LaunchedEffect(failure != null, front) { if (front) onFailure(failure != null) }
