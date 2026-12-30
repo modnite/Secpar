@@ -123,8 +123,13 @@ struct Typematic {
 struct TypematicState {
     /// The key repeating, when its next repeat is due, and when it started.
     key: Option<((u16, Option<u8>), Instant, Instant)>,
+    /// When the client last said the key is still down. None: nobody says, so it just repeats.
+    heard: Option<Instant>,
     stop: bool,
 }
+/// Without word from the client for this long, a key stops repeating until there is some: its release
+/// may be lost or held up on the way (see `secpar_host_core::word`).
+const HEARD: Duration = Duration::from_millis(150);
 /// A lost key-up must not type forever.
 const REPEAT_AT_MOST: Duration = Duration::from_secs(30);
 
@@ -137,6 +142,7 @@ impl Typematic {
             .spawn(move || {
                 let (lock, wake) = &*shared;
                 let mut s = lock.lock().unwrap();
+                let mut paused = None;
                 loop {
                     if s.stop {
                         return;
@@ -154,6 +160,14 @@ impl Typematic {
                         s = wake.wait_timeout(s, next - now).unwrap().0;
                         continue;
                     }
+                    if s.heard.is_some_and(|at| now.duration_since(at) > HEARD) {
+                        if paused != Some(since) {
+                            paused = Some(since);
+                            crate::log::line("input: no word from the device about the key it holds, it stops repeating");
+                        }
+                        s = wake.wait(s).unwrap();
+                        continue;
+                    }
                     // Behind by more than a beat (a busy computer): carry on from now rather than catch up.
                     let after = if next + every <= now { now + every } else { next + every };
                     s.key = Some(((vk, pos), after, since));
@@ -168,8 +182,22 @@ impl Typematic {
     fn set(&self, key: Option<(u16, Option<u8>)>, delay: Duration) {
         let (lock, wake) = &*self.state;
         let now = Instant::now();
-        lock.lock().unwrap().key = key.map(|key| (key, now + delay, now));
+        let mut s = lock.lock().unwrap();
+        s.key = key.map(|key| (key, now + delay, now));
+        s.heard = s.heard.map(|_| now);
         wake.notify_one();
+    }
+    /// The client says the key is still down.
+    fn heard(&self) {
+        let (lock, wake) = &*self.state;
+        let mut s = lock.lock().unwrap();
+        s.heard = s.heard.map(|_| Instant::now());
+        wake.notify_one();
+    }
+    /// How long nobody has said that the key is down, once that is too long, ms.
+    fn silent(&self) -> Option<u128> {
+        let silent = self.state.0.lock().unwrap().heard?.elapsed();
+        (silent > HEARD).then_some(silent.as_millis())
     }
     fn current(&self) -> Option<u16> {
         self.state.0.lock().unwrap().key.map(|((vk, _), ..)| vk)
@@ -204,6 +232,8 @@ pub struct Input<E: Emitter + Send + 'static> {
     rect: Rect,
     typematic: Typematic,
     delay: Duration,
+    /// Ctrl+Alt+Del went out and its Delete is still down.
+    sas: bool,
     /// The stylus is near the picture, and what stands in for it where Windows takes no pen.
     pen_on: bool,
     pen_mouse: AsMouse,
@@ -223,7 +253,13 @@ impl<E: Emitter + Send + 'static> Input<E> {
     fn with_timing(e: E, rect: Rect, delay: Duration, every: Duration) -> Self {
         let e = Arc::new(Mutex::new(e));
         let typematic = Typematic::start(e.clone(), every);
-        Input { e: Shared(e), held: HeldSet::default(), rect, typematic, delay, pen_on: false, pen_mouse: AsMouse::default() }
+        Input { e: Shared(e), held: HeldSet::default(), rect, typematic, delay, sas: false, pen_on: false, pen_mouse: AsMouse::default() }
+    }
+
+    /// Keys repeat only while the client keeps saying they are down, with their press again.
+    pub fn while_heard(self) -> Self {
+        self.typematic.state.0.lock().unwrap().heard = Some(Instant::now());
+        self
     }
 
     pub fn handle(&mut self, m: &ClientMsg) -> Result<(), &'static str> {
@@ -262,12 +298,17 @@ impl<E: Emitter + Send + 'static> Input<E> {
                 let vk = u16::try_from(*vk).ok().filter(|v| (1..=254).contains(v)).ok_or("bad_request")?;
                 if *down {
                     // Delete with Ctrl and Alt held: the secure attention sequence, not a key.
-                    if vk == 0x2E && self.held.ctrl_alt() {
-                        self.e.emit(&[Ev::Sas]);
+                    if vk == 0x2E && (self.sas || self.held.ctrl_alt()) {
+                        if !std::mem::replace(&mut self.sas, true) {
+                            self.e.emit(&[Ev::Sas]);
+                        }
                         return Ok(());
                     }
                     // The client's own repeat of a held key: this computer repeats it already.
                     if !self.held.press_key(vk, pos) {
+                        if self.typematic.current() == Some(vk) {
+                            self.typematic.heard();
+                        }
                         return Ok(());
                     }
                     self.e.emit(&[Ev::Key { vk, down: true, pos }]);
@@ -275,11 +316,17 @@ impl<E: Emitter + Send + 'static> Input<E> {
                     self.typematic.set(repeats(vk).then_some((vk, pos)), self.delay);
                 } else {
                     // A Delete that went out as Ctrl+Alt+Del was never pressed here.
+                    if vk == 0x2E {
+                        self.sas = false;
+                    }
                     let held = self.held.release_key(vk);
                     if held.is_none() && vk == 0x2E {
                         return Ok(());
                     }
                     if self.typematic.current() == Some(vk) {
+                        if let Some(ms) = self.typematic.silent() {
+                            crate::log::line(&format!("input: a held key came up after {ms} ms without word from the device"));
+                        }
                         self.typematic.set(None, self.delay);
                     }
                     self.e.emit(&[Ev::Key { vk, down: false, pos: held.unwrap_or(pos) }]);
@@ -305,6 +352,7 @@ impl<E: Emitter + Send + 'static> Input<E> {
 
     pub fn release_all(&mut self) {
         self.typematic.set(None, self.delay);
+        self.sas = false;
         if self.pen_on {
             let _ = self.handle(&ClientMsg::Pen(Pen::default()));
         }
@@ -522,6 +570,48 @@ mod tests {
     }
 
     #[test]
+    fn a_key_whose_release_is_held_up_stops_repeating() {
+        let rec = Rec::default();
+        let mut i = Input::with_timing(rec.clone(), Rect::default(), Duration::from_millis(250), Duration::from_millis(20)).while_heard();
+        let key = |down| ClientMsg::Key { vk: 0x49, down, pos: None };
+        // A tap whose release takes a second to arrive: one letter.
+        i.handle(&key(true)).unwrap();
+        std::thread::sleep(Duration::from_millis(1000));
+        i.handle(&key(false)).unwrap();
+        assert_eq!(keys(&rec), vec![(0x49, true), (0x49, false)]);
+        // Really held, and said so: it repeats, stops with the word, and goes on with it.
+        rec.0.lock().unwrap().clear();
+        let hold = |i: &mut Input<Rec>, times| {
+            for _ in 0..times {
+                i.handle(&key(true)).unwrap();
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+        hold(&mut i, 10);
+        let first = keys(&rec).len();
+        assert!(first >= 5, "{first}");
+        std::thread::sleep(Duration::from_millis(400));
+        let silent = keys(&rec).len();
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(keys(&rec).len(), silent, "nothing typed without word");
+        hold(&mut i, 6);
+        assert!(keys(&rec).len() >= silent + 5);
+    }
+
+    #[test]
+    fn quick_presses_of_one_key_all_count() {
+        // A phone's keyboard app deletes with a press and release for each letter.
+        let rec = Rec::default();
+        let mut i = Input::with_timing(rec.clone(), Rect::default(), Duration::from_millis(250), Duration::from_millis(20)).while_heard();
+        for _ in 0..20 {
+            i.handle(&ClientMsg::Key { vk: 0x08, down: true, pos: None }).unwrap();
+            i.handle(&ClientMsg::Key { vk: 0x08, down: false, pos: None }).unwrap();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(keys(&rec), [(0x08, true), (0x08, false)].repeat(20));
+    }
+
+    #[test]
     fn a_key_pressed_by_position_repeats_and_comes_up_by_it() {
         let rec = Rec::default();
         let mut i = Input::with_timing(rec.clone(), Rect::default(), Duration::from_millis(30), Duration::from_millis(10));
@@ -559,11 +649,11 @@ mod tests {
     fn ctrl_alt_del_goes_out_as_the_secure_attention_sequence() {
         let rec = Rec::default();
         let mut i = Input::with_timing(rec.clone(), Rect::default(), Duration::from_secs(5), Duration::from_secs(5));
-        for (vk, down) in [(0xA2, true), (0xA4, true), (0x2E, true), (0x2E, false), (0xA4, false), (0xA2, false)] {
+        for (vk, down) in [(0xA2, true), (0xA4, true), (0x2E, true), (0x2E, true), (0x2E, false), (0xA4, false), (0xA2, false)] {
             i.handle(&ClientMsg::Key { vk, down, pos: None }).unwrap();
         }
         let got = rec.0.lock().unwrap().clone();
-        assert!(got.contains(&Ev::Sas), "{got:?}");
+        assert_eq!(got.iter().filter(|e| **e == Ev::Sas).count(), 1, "{got:?}");
         assert!(!keys(&rec).iter().any(|k| k.0 == 0x2E), "Delete itself never reaches this computer");
         // Delete alone is still Delete.
         let rec = Rec::default();

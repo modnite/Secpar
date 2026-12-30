@@ -1797,3 +1797,15 @@ connected to this PC." The 30 second limit started over every second. It holds n
 its old seat over at once, and the host log says when a friend connects, drops or is refused.
 
 Checked with unit tests on the shared host code. Not tried with a real dropped connection yet.
+
+## Keys that repeated by themselves (December 30)
+
+Hosts repeat a held key from its press until its release arrives. With the shortest repeat delay in Windows
+(250 ms), a release held up that long on a far or lossy link typed a row of letters. Clients now say every
+50 ms that a key is still down, and hosts stop repeating it soon after they hear nothing. Lost releases also
+go out again ten times a second until the host has them. Ctrl+Alt+Del held down goes out once.
+
+In a simulation with 136 ms each way, a tap whose release got stuck typed 5 letters with 300 ms of nothing
+getting through, 18 with 700 ms and 42 with 1.5 s before, and one now. A key really held for 3 s types as
+many letters as before, also with one packet in ten lost. The host log says when a key stopped repeating and
+how late its release was. Not tried over a real bad link yet.

@@ -13,6 +13,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
         Arc,
     },
+    time::{Duration, Instant},
 };
 
 pub struct Input {
@@ -35,10 +36,18 @@ pub struct Input {
     desk_failed: bool,
     desk_keys: BTreeSet<u16>,
     desk_buttons: BTreeSet<u16>,
+    /// The newest key held that the desktop repeats, and whether it was let go for want of word from
+    /// the device.
+    last: Option<(u16, Instant)>,
+    paused: bool,
     /// The stylus, once one came: the tablet it draws on, and the mouse until the desktop has seen that.
     tablet: Option<(Desk, std::time::Instant)>,
     tablet_failed: bool,
     pen_mouse: AsMouse,
+}
+/// Keys a desktop repeats while they are held: not modifiers and locks.
+fn repeats(code: u16) -> bool {
+    !matches!(code, 29 | 42 | 54 | 56 | 58 | 69 | 70 | 97 | 100 | 125 | 126)
 }
 /// A picture size shared between the video thread and the input task.
 pub fn pack_size(w: u32, h: u32) -> u64 {
@@ -59,6 +68,8 @@ impl Input {
             desk_failed: false,
             desk_keys: BTreeSet::new(),
             desk_buttons: BTreeSet::new(),
+            last: None,
+            paused: false,
             tablet: None,
             tablet_failed: false,
             pen_mouse: AsMouse::default(),
@@ -152,6 +163,9 @@ impl Input {
                 } else {
                     self.desk_keys.remove(&code);
                 }
+                if self.newest(code, down) {
+                    return;
+                }
                 if let Some((keyboard, _)) = self.desk() {
                     let _ = keyboard.key(code, down);
                 }
@@ -235,12 +249,13 @@ impl Input {
                 self.release_desk()
             }
             self.was_locked = locked;
+            (self.last, self.paused) = (None, false);
         }
         if locked {
             self.apply_locked(message);
             return Ok(());
         }
-        let p = &self.portal;
+        let p = self.portal.clone();
         let s = &p.session;
         let state = |down| {
             if down {
@@ -318,6 +333,9 @@ impl Input {
                 } else {
                     self.keys.remove(&code);
                 }
+                if self.newest(code as u16, down) {
+                    return Ok(());
+                }
                 p.remote
                     .notify_keyboard_keycode(s, code, state(down), Default::default())
                     .await
@@ -340,12 +358,47 @@ impl Input {
         };
         result.map_err(|_| "The desktop portal rejected remote input.".into())
     }
+    /// Keeps track of the newest key. True for the release of one that is up already.
+    fn newest(&mut self, code: u16, down: bool) -> bool {
+        if down {
+            if repeats(code) {
+                (self.last, self.paused) = (Some((code, Instant::now())), false);
+            }
+            return false;
+        }
+        if self.last.is_none_or(|(last, _)| last != code) {
+            return false;
+        }
+        self.last = None;
+        std::mem::take(&mut self.paused)
+    }
+    /// The desktop repeats a held key until it comes up, and its release may be lost or held up on
+    /// the way. Without word from the device the key is let go, and pressed again when there is some.
+    pub async fn hold(&mut self, heard: bool, wait: Duration) {
+        let Some((code, pressed)) = self.last else { return };
+        if heard != self.paused || !heard && pressed.elapsed() < wait {
+            return;
+        }
+        self.paused = !heard;
+        if self.paused {
+            eprintln!("secpar: input: no word from the device about the key it holds, letting go of it");
+        }
+        if self.was_locked {
+            if let Some((keyboard, _)) = &self.desk {
+                let _ = keyboard.key(code, heard);
+            }
+        } else {
+            let state = if heard { KeyState::Pressed } else { KeyState::Released };
+            let _ = self.portal.remote.notify_keyboard_keycode(&self.portal.session, code.into(), state, Default::default()).await;
+        }
+    }
     /// Release only this session's held input before disconnect/revocation.
     pub async fn release_all(&mut self) {
         if let Some((tablet, _)) = &self.tablet {
             let _ = tablet.pen(&Pen::default());
         }
         self.pen_mouse = AsMouse::default();
+        (self.last, self.paused) = (None, false);
         self.release_desk();
         self.release_portal().await;
     }

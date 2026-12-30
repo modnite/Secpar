@@ -85,6 +85,8 @@ struct Shared {
     muted: AtomicBool,
     /// Nothing heard for [`QUIET`]: only probes go out.
     quiet: AtomicBool,
+    /// When the device last said its held keys are still down, by [`now_us`].
+    heard: AtomicU64,
     /// The client lost packets lately and wants its sound twice, by its last report.
     twice: AtomicBool,
     /// How long this viewer's packets are spread over.
@@ -108,6 +110,9 @@ pub type RelayProvider = Arc<dyn Fn() -> Option<secpar_host_core::relay::TurnSer
 const TIMEOUT: Duration = Duration::from_secs(12);
 /// Silence after which the picture and sound wait for the device instead of filling the line.
 const QUIET: Duration = Duration::from_secs(5);
+/// Without word from the device for this long, the key it holds is let go until there is some. Less
+/// than any desktop waits before it repeats a key, so a tap with a late release types one letter.
+const HEARD: Duration = Duration::from_millis(400);
 /// The older of two frame ids, which go round.
 fn older(a: Option<u32>, b: u32) -> u32 {
     a.filter(|&a| secpar_host_core::lanes::later_id(a, b) == b).unwrap_or(b)
@@ -466,6 +471,7 @@ impl Stream {
             times: Mutex::default(),
             muted: AtomicBool::new(false),
             quiet: AtomicBool::new(false),
+            heard: AtomicU64::new(0),
             twice: AtomicBool::new(false),
             spread: Default::default(),
             turn: Default::default(),
@@ -534,6 +540,11 @@ impl Stream {
                     target.release_all().await;
                 }
                 let_go = quiet;
+                // Only with nothing waiting: a release in the queue comes before pressing the key again.
+                let heard = now_us().saturating_sub(input_shared.heard.load(Ordering::Acquire)) < HEARD.as_micros() as u64;
+                if input_rx.is_empty() && !quiet {
+                    target.hold(heard, HEARD).await;
+                }
                 tokio::select! {msg=input_rx.recv()=>match msg {Some(msg)=>{
                     // The UDP input path asks the same gate as the control connection.
                     if let Some(g)=&input_gate {
@@ -565,6 +576,7 @@ impl Stream {
             let (mut seen, mut probe_seq) = (None::<u64>, None::<u32>);
             let mut last_rx = Instant::now();
             let mut last_repair = None;
+            let mut word = secpar_host_core::word::Word::default();
             let begun = Instant::now();
             let mut last_punch = Instant::now() - Duration::from_secs(1);
             while !rx_shared.stop.load(Ordering::Relaxed) {
@@ -621,6 +633,7 @@ impl Stream {
                     rx_shared.idr.store(true, Ordering::Relaxed);
                 }
                 up.on_packet(h.seq, h.flags & secpar_stream::header::PATH_TEST != 0);
+                let holding = if h.typ == Type::Input { word.input(&p) } else { word.other() };
                 match h.typ {
                     Type::Probe if p.len() >= 16 && h.flags & secpar_stream::header::PATH_TEST != 0 => {
                         // A client timing another path: answer there, the stream stays put.
@@ -735,6 +748,10 @@ impl Stream {
                     }
                     Type::Bye => break,
                     _ => {}
+                }
+                // After its events are in the queue: a release in the packet comes first.
+                if holding {
+                    rx_shared.heard.store(now_us(), Ordering::Release);
                 }
             }
             rx_shared.stop.store(true, Ordering::Relaxed);
@@ -1218,7 +1235,7 @@ mod tests {
         assert_eq!(*log.lock().unwrap(), ["plug 1", "update 1 4096 255", "unplug 1"], "id 9 is out of range and ignored");
     }
     pub(super) fn synthetic_shared()->Arc<Shared> {
-        Arc::new(Shared {socket:UdpSocket::bind("127.0.0.1:0").unwrap(),crypt:Crypt::new(&[7;32],9),peer:Mutex::new(None),seq:AtomicU32::new(0),stop:AtomicBool::new(false),idr:AtomicBool::new(false),lost:Mutex::default(),names_losses:AtomicBool::new(false),last_key:Mutex::default(),rtt_ms:AtomicU32::new(0),waiting:AtomicU32::new(0),kbps:AtomicU32::new(12_000),fec:AtomicU8::new(15),limit:Mutex::default(),link:Arc::new(Link::new()),history:Mutex::default(),host_delay:Mutex::default(),times:Mutex::default(),muted:AtomicBool::new(false),quiet:AtomicBool::new(false),query:stun::Query::start(|_,_|false),files:yielding::Stream::open("test"),twice:AtomicBool::new(false),spread:Default::default(),turn:Default::default(),every:AtomicU32::new(16_667)})
+        Arc::new(Shared {heard:AtomicU64::new(0),socket:UdpSocket::bind("127.0.0.1:0").unwrap(),crypt:Crypt::new(&[7;32],9),peer:Mutex::new(None),seq:AtomicU32::new(0),stop:AtomicBool::new(false),idr:AtomicBool::new(false),lost:Mutex::default(),names_losses:AtomicBool::new(false),last_key:Mutex::default(),rtt_ms:AtomicU32::new(0),waiting:AtomicU32::new(0),kbps:AtomicU32::new(12_000),fec:AtomicU8::new(15),limit:Mutex::default(),link:Arc::new(Link::new()),history:Mutex::default(),host_delay:Mutex::default(),times:Mutex::default(),muted:AtomicBool::new(false),quiet:AtomicBool::new(false),query:stun::Query::start(|_,_|false),files:yielding::Stream::open("test"),twice:AtomicBool::new(false),spread:Default::default(),turn:Default::default(),every:AtomicU32::new(16_667)})
     }
     /// The receive loop's job for a relay: the TURN server's answers go to the link.
     fn serve_relay_answers(shared: &Arc<Shared>) {
