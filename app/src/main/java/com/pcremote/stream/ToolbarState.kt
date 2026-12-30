@@ -88,7 +88,25 @@ class ToolbarState {
     /** Ctrl+Alt+S hides the Secpar button. */
     var buttonHidden by mutableStateOf(false)
     val bar = KeyboardBarModel()
-    var barTick by mutableIntStateOf(0)
+    /** The phone's keyboard is on screen, and whether it has been since [keyboardOpen]: with a real keyboard attached Android may never show it. */
+    var imeShown by mutableStateOf(false)
+        private set
+    private var imeSeen by mutableStateOf(false)
+    /** Goes up each time the phone's keyboard is asked for. */
+    var imeAsk by mutableIntStateOf(0)
+        private set
+    /** Put away by Android's own Back or hide key, with the key row still open. */
+    val imeDismissed get() = keyboardOpen && imeSeen && !imeShown
+
+    fun imeChanged(shown: Boolean) { imeShown = shown; if (shown && keyboardOpen) imeSeen = true }
+    fun closeKeyboard() { keyboardOpen = false; imeSeen = false }
+    fun askIme() { imeAsk++ }
+    /** The stream bar's Keyboard button: one tap brings back a keyboard that was put away. */
+    fun tapKeyboard() = when {
+        !keyboardOpen -> { imeSeen = false; keyboardOpen = true; askIme() }
+        imeDismissed -> askIme()
+        else -> closeKeyboard()
+    }
 }
 
 /** A computer the Display menu can move the stream to, with its last round trip in ms. */

@@ -5,16 +5,17 @@ enum class Mod(val vk: Int) { CTRL(0x11), ALT(0x12), SHIFT(0x10), WIN(0x5B) }
 enum class ModState { OFF, ONE_SHOT, LOCKED }
 
 /**
- * Sticky modifiers for the keyboard bar: tap = one-shot (applies to the next key),
+ * Sticky modifiers for the key row: tap = one-shot (applies to the next key),
  * double-tap = locked until tapped again.
  */
 class KeyboardBarModel {
-    private val states = mutableMapOf<Mod, ModState>().withDefault { ModState.OFF }
+    /** Compose reads these: the key row redraws when one changes. */
+    private val states = androidx.compose.runtime.mutableStateMapOf<Mod, ModState>()
     private val lastTap = mutableMapOf<Mod, Long>()
     /** Modifiers sent down by [downPrefix] and not yet released. */
     private var held: List<Int> = emptyList()
 
-    fun state(m: Mod): ModState = states.getValue(m)
+    fun state(m: Mod): ModState = states[m] ?: ModState.OFF
 
     fun tap(m: Mod, nowMs: Long) {
         val prev = lastTap[m]

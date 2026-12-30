@@ -100,7 +100,7 @@ private fun Overlay(state: ToolbarState, a: ToolbarActions, initialPage: MenuPag
     var pageX by remember { mutableStateOf(initialX) }
     val panel = page != null
     // Only what is on screen: over a failed or connecting stream Back leaves (StreamScreen).
-    BackHandler(enabled = (panel || state.keyboardOpen) && state.connected) { if (panel) page = null else state.keyboardOpen = false }
+    BackHandler(enabled = (panel || state.keyboardOpen) && state.connected) { if (panel) page = null else state.closeKeyboard() }
     // What a menu belongs to can go while it is open: the last other computer, the microphone, the whole stream.
     val gone = when (page) {
         MenuPage.DISPLAYS -> state.displays.size < 2 && state.computers.isEmpty()
@@ -143,9 +143,10 @@ private fun Overlay(state: ToolbarState, a: ToolbarActions, initialPage: MenuPag
             PinnedStats(state, low = maxHeight < 420.dp, Modifier.align(Alignment.TopStart).padding(start = 12.dp, top = MenuTokens.PANEL_Y_WITH_STRIP.dp, bottom = 12.dp)) {
                 state.statsPinned = false; a.setStatsPinned(false)
             }
-        AnimatedVisibility(state.keyboardOpen, Modifier.align(Alignment.TopCenter).padding(top = 56.dp),
-            enter = slideInVertically { -it } + fadeIn(), exit = slideOutVertically { -it } + fadeOut()) {
-            KeyboardBar(state, a)
+        // Right above the phone's keyboard (its height is in safeDrawing), or at the bottom without it.
+        AnimatedVisibility(state.keyboardOpen, Modifier.align(Alignment.BottomCenter).padding(horizontal = 12.dp, vertical = 6.dp),
+            enter = slideInVertically { it } + fadeIn(), exit = slideOutVertically { it } + fadeOut()) {
+            KeyRow(state.bar, a::keys, state.imeShown, onKeyboard = state::askIme, onClose = state::closeKeyboard)
         }
         // Scrim + side panel
         AnimatedVisibility(panel, enter = fadeIn(), exit = fadeOut()) {
@@ -298,11 +299,11 @@ private fun StreamBar(state: ToolbarState, a: ToolbarActions, open: Boolean, sho
                 if (state.micOffered) Split(R.drawable.lucide_mic, "Microphone", state.micOn, MenuPage.MIC_SOURCE) { state.micOn = !state.micOn; a.setMic(state.micOn) }
                 if (state.camOffered) Split(R.drawable.lucide_video, "Camera", state.camOn, MenuPage.CAM_SOURCE) { state.camOn = !state.camOn; a.setCam(state.camOn) }
                 Box(Modifier.padding(horizontal = 4.dp).width(1.dp).height(20.dp).background(Color(0xFF2A3340)))
-                Glyph(R.drawable.lucide_keyboard, "Keyboard", on = state.keyboardOpen) { closeMenu(); state.filesOpen = false; a.keyboard() }
+                Glyph(R.drawable.lucide_keyboard, "Keyboard", on = state.keyboardOpen && !state.imeDismissed) { closeMenu(); state.filesOpen = false; a.keyboard() }
                 Glyph(R.drawable.lucide_mouse, "Trackpad", on = state.trackpad) { state.trackpad = !state.trackpad; a.setTrackpad(state.trackpad) }
                 // Files on this computer, as a sheet over the stream. Mint while it is open.
                 if (state.filesOffered) Glyph(R.drawable.lucide_folder, if (state.filesOpen) "Close Files" else "Files on this computer", on = state.filesOpen) {
-                    closeMenu(); state.keyboardOpen = false; state.filesOpen = !state.filesOpen
+                    closeMenu(); state.closeKeyboard(); state.filesOpen = !state.filesOpen
                 }
                 // Colour, Send logs, Stats for nerds, picture in picture and the special keys: one More menu.
                 var moreX by remember { mutableStateOf(0f) }
@@ -648,62 +649,6 @@ internal fun StreamMenuRow(icon: Int, label: String, value: String? = null, arro
         } else Spacer(Modifier.width(MenuTokens.VALUE_END.dp))
     }
 }
-
-@Composable
-private fun KeyboardBar(state: ToolbarState, a: ToolbarActions) {
-    val c = LocalMidnight.current
-    val haptics = rememberHaptics()
-    var fn by remember { mutableStateOf(false) }
-    @Suppress("UNUSED_EXPRESSION") state.barTick // recompose when modifiers change
-
-    @Composable
-    fun Cap(text: String? = null, @androidx.annotation.DrawableRes icon: Int? = null, mod: Mod? = null, onClick: () -> Unit) {
-        val st = mod?.let { state.bar.state(it) } ?: ModState.OFF
-        val bg = when (st) { ModState.LOCKED -> c.accent; ModState.ONE_SHOT -> c.accent.copy(alpha = 0.3f); else -> c.surfaceHigh }
-        val fg = if (st == ModState.LOCKED) c.onAccent else c.text
-        Box(
-            Modifier.height(40.dp).widthIn(min = 44.dp).clip(MidnightShapes.control).background(bg)
-                .clickable { haptics.tick(); onClick() }.padding(horizontal = 12.dp),
-            contentAlignment = Alignment.Center,
-        ) {
-            if (icon != null) Icon(painterResource(icon), text, tint = fg, modifier = Modifier.size(20.dp))
-            else Text(text ?: "", color = fg, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
-        }
-    }
-
-    fun press(vk: Int) = a.keys(state.bar.key(vk)).also { state.barTick++ }
-    fun tapMod(m: Mod) { state.bar.tap(m, System.currentTimeMillis()); state.barTick++ }
-
-    Row(
-        Modifier.clip(MidnightShapes.card).background(glass()).border(1.dp, c.border, MidnightShapes.card)
-            .horizontalScroll(rememberScrollState()).padding(8.dp),
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        if (fn) {
-            for (i in 0 until 12) Cap("F${i + 1}") { press(VK_F1 + i) }
-            Cap(icon = R.drawable.lucide_corner_down_left) { fn = false }
-        } else {
-            Cap("Esc") { press(VK_ESC) }
-            Cap(icon = R.drawable.lucide_arrow_right_to_line) { press(VK_TAB) }
-            Cap("Ctrl", mod = Mod.CTRL) { tapMod(Mod.CTRL) }
-            Cap("Alt", mod = Mod.ALT) { tapMod(Mod.ALT) }
-            Cap("Shift", mod = Mod.SHIFT) { tapMod(Mod.SHIFT) }
-            Cap(icon = R.drawable.lucide_app_window, mod = Mod.WIN) { tapMod(Mod.WIN) }
-            Cap(icon = R.drawable.lucide_chevron_left) { press(VK_LEFT) }
-            Cap(icon = R.drawable.lucide_chevron_up) { press(VK_UP) }
-            Cap(icon = R.drawable.lucide_chevron_down) { press(VK_DOWN) }
-            Cap(icon = R.drawable.lucide_chevron_right) { press(VK_RIGHT) }
-            Cap("Fn") { fn = true }
-            Cap("Del") { press(VK_DELETE) }
-            Cap("Home") { press(VK_HOME) }
-            Cap("End") { press(VK_END) }
-            Cap("PgUp") { press(VK_PGUP) }
-            Cap("PgDn") { press(VK_PGDN) }
-        }
-    }
-}
-
-
 
 /** Midnight connecting screen. */
 @Composable

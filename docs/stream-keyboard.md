@@ -87,6 +87,20 @@ Wayland itself for older hosts.
   to change.
 
 
+## The phone's own keyboard (Android)
+
+`modes/PhoneKeyboard.kt` is what the keyboard app types into, `stream/KeyRow.kt` the row of keys above it.
+
+- Android never says that a key on the phone's keyboard is held: Backspace arrives as one delete after
+  another. Each is sent as a whole press, down and up at once, so the host holds none of them down and
+  a lost key-up cannot leave one repeating. Keys held in the row repeat the same way, after 400 ms.
+- The field keeps only the word still being composed. The keyboard is not restarted after each letter;
+  that is what used to end a held Backspace after one.
+- Letters do not repeat: a held letter opens the keyboard app's list of accents, and nothing is sent.
+- Put away with Back, the row stays at the bottom. Its first key, or Keyboard in the stream bar, brings
+  the keyboard back with one tap; its last key or a second Back closes the row.
+- A real keyboard's keys still go down and up as pressed. They come up when the field loses the focus.
+
 ## System shortcuts on Wayland
 
 On a supported compositor, Send system shortcuts to the host uses the standard
