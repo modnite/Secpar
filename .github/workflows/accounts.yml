@@ -2,9 +2,9 @@ name: Account service
 on:
   push:
     branches: [main]
-    paths: ['cloud/accounts/**', '.github/workflows/accounts.yml']
+    paths: ['cloud/accounts/**', 'cloud/app-server/**', 'cloud/rendezvous/**', '.github/workflows/accounts.yml']
   pull_request:
-    paths: ['cloud/accounts/**', '.github/workflows/accounts.yml']
+    paths: ['cloud/accounts/**', 'cloud/app-server/**', 'cloud/rendezvous/**', '.github/workflows/accounts.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -29,3 +29,7 @@ jobs:
       - name: Exercise the real Worker runtime and D1 enrollment
         run: npm run test:runtime
         working-directory: cloud/accounts
+      - name: The account server in the app is built from this code
+        run: node cloud/app-server/build.mjs && git diff --exit-code --stat -- cloud/app-server/dist
+      - run: npm ci --ignore-scripts && npm test
+        working-directory: cloud/rendezvous

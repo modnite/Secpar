@@ -30,7 +30,7 @@ Each package is one app. On Windows and Linux the same app hosts this computer a
 - Appearance: Settings › General › Appearance picks the theme (System, Dark, OLED or Light) and the accent colour (Mint, Blue, Violet, Pink, Orange, Cyan, Lime, Gold, Red or a custom colour), on computers and Android. The stream bar stays dark over the picture and takes the accent.
 - Relay: when a network blocks the relay's usual UDP traffic, Secpar reaches it over TLS on port 443.
 - Relay for others: Windows and Linux computers can lend upload to other people's streams, with upload and monthly limits, from Settings › Host. Relays only forward encrypted packets. See [docs/community-relays.md](docs/community-relays.md).
-- Your own server: run the account server and relays yourself with Docker, and pick it on the sign-in screen. Friends on other servers are name@server. See [docs/self-hosting.md](docs/self-hosting.md) and [docs/federation.md](docs/federation.md).
+- Your own server: turn on Account server in Settings › Host on Windows or Linux and give it a name that people type on the sign-in screen. See [docs/account-server.md](docs/account-server.md). Or run the account server and relays yourself with Docker, and pick it on the sign-in screen. Friends on other servers are name@server. See [docs/self-hosting.md](docs/self-hosting.md) and [docs/federation.md](docs/federation.md).
 - No account: on the same network, Computers nearby on the sign-in screen connects without signing in.
 - Lock screen: you can sign in at a locked Windows or Linux computer from your own devices. Friends cannot.
 - Sound and controllers: the computer's sound plays on the connecting device, and controllers attached to that device work on the computer.

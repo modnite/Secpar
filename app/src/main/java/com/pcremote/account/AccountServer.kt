@@ -16,6 +16,15 @@ object AccountServer {
     /** Saves the choice; set by [AccountRuntime]. */
     @Volatile var persist: (String?) -> Unit = {}
 
+    /** Where to reach [origin]: for a server inside an app, the port on this phone that leads to it. */
+    val base: String get() = HomeServer.base(origin)
+
+    /** The server runs in somebody's app, where people have a username and no email. */
+    val home: Boolean get() = HomeServer.nameOf(origin) != null
+
+    /** How people know [origin]: the name of a server inside an app, otherwise its address. */
+    fun shown(origin: String): String = HomeServer.nameOf(origin) ?: origin.substringAfter("://")
+
     /** A self-hosted server is in use. */
     val custom: Boolean get() = origin != DEFAULT
 
@@ -30,22 +39,24 @@ object AccountServer {
         origin = saved?.takeIf { validOrigin(it) } ?: DEFAULT
     }
 
-    /** `scheme://host[:port]` of [origin], for the transport check. */
-    fun authority(): String = URI(origin).rawAuthority
+    /** `scheme://host[:port]` of [base], for the transport check. */
+    fun authority(): String = URI(base).rawAuthority
 
-    fun scheme(): String = URI(origin).scheme
+    fun scheme(): String = URI(base).scheme
 
     /** `wss://<server>/v1/events`, `ws://` for a server on the local network. */
     fun eventsUrl(): String = (if (scheme() == "http") "ws://" else "wss://") + authority() + "/v1/events"
 
     /**
-     * What the person typed as a server: trimmed, `https://` added when no scheme was typed.
+     * What the person typed as a server: trimmed, `https://` added when no scheme was typed. One
+     * word is the name of a server inside an app.
      * Blank or Secpar's own means null (the default). Throws [IllegalArgumentException] when it
      * isn't a server address.
      */
     fun normalize(typed: String): String? {
         val t = typed.trim().trimEnd('/')
         if (t.isEmpty()) return null
+        t.lowercase(java.util.Locale.ROOT).let { if (HomeServer.nameOk(it)) return HomeServer.origin(it) }
         val full = (if ("://" in t) t else "https://$t").lowercase(java.util.Locale.ROOT)
         if (full == DEFAULT) return null
         require(validOrigin(full)) { "Not a server address." }
@@ -93,7 +104,7 @@ object AccountServer {
 /** True when [origin] answers `/health` like a Secpar account server. Blocking; call off the main thread. */
 internal fun serverAnswers(origin: String): Boolean = runCatching {
     val client = okhttp3.OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
-        .connectTimeout(8, java.util.concurrent.TimeUnit.SECONDS).readTimeout(8, java.util.concurrent.TimeUnit.SECONDS).build()
+        .connectTimeout(8, java.util.concurrent.TimeUnit.SECONDS).readTimeout(if (origin.startsWith("http://127.")) 20 else 8, java.util.concurrent.TimeUnit.SECONDS).build()
     client.newCall(okhttp3.Request.Builder().url("$origin/health").build()).execute().use { r ->
         r.isSuccessful && kotlinx.serialization.json.Json.parseToJsonElement(r.body.string().take(4096))
             .let { (it as? kotlinx.serialization.json.JsonObject)?.get("service")?.toString() == "\"secpar-accounts\"" }

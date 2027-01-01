@@ -65,27 +65,46 @@ async fn a_bad_name_is_refused_before_anything_happens() {
     assert_eq!((home.view().phase, home.view().name), ("off", None));
 }
 
-/// The real thing: `SECPAR_WORKERD=<workerd of the pinned version> SECPAR_RENDEZVOUS=<bundled
-/// cloud/rendezvous/src/index.ts> cargo test -- --ignored the_whole_way`
-#[tokio::test(flavor = "multi_thread")]
-#[ignore]
-async fn the_whole_way() {
-    let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
-    let (program, bundle) = (std::env::var("SECPAR_WORKERD").unwrap(), std::env::var("SECPAR_RENDEZVOUS").unwrap());
-    // The meeting point.
+async fn meeting_point(program: &str) -> tokio::process::Child {
     let meeting = folder("meeting");
     std::fs::create_dir_all(meeting.join("data")).unwrap();
-    std::fs::copy(bundle, meeting.join("r.js")).unwrap();
+    std::fs::copy(std::env::var("SECPAR_RENDEZVOUS").unwrap(), meeting.join("r.js")).unwrap();
     std::fs::write(meeting.join("config.capnp"), r#"using Workerd = import "/workerd/workerd.capnp";
 const config :Workerd.Config = (services = [(name = "r", worker = (modules = [(name = "r.js", esModule = embed "r.js")], compatibilityDate = "2026-10-01",
   bindings = [(name = "ROOM", durableObjectNamespace = "Room")],
   durableObjectNamespaces = [(className = "Room", uniqueKey = "room", enableSql = true)], durableObjectStorage = (localDisk = "data"))),
   (name = "data", disk = (path = "data", writable = true))],
   sockets = [(name = "http", address = "127.0.0.1:8897", http = (), service = "r")]);"#).unwrap();
-    let _point = tokio::process::Command::new(&program).args(["serve", "config.capnp", "--experimental"]).current_dir(&meeting).kill_on_drop(true).spawn().unwrap();
+    let point = tokio::process::Command::new(program).args(["serve", "config.capnp", "--experimental"]).current_dir(&meeting).kill_on_drop(true).spawn().unwrap();
     while tokio::net::TcpStream::connect("127.0.0.1:8897").await.is_err() { tokio::time::sleep(Duration::from_millis(50)).await; }
     secpar_home::meet_at("ws://127.0.0.1:8897");
+    point
+}
 
+/// A server for the phone's tests to talk to: HomeServerTest.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn a_server_to_try() {
+    let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+    let program = std::env::var("SECPAR_WORKERD").unwrap();
+    let _point = meeting_point(&program).await;
+    let dir = folder("try");
+    std::fs::copy(&program, dir.join("workerd")).unwrap();
+    let home = open(&dir);
+    tokio::spawn(home.clone().run());
+    home.start(Some("riverside".into())).await.unwrap();
+    straight::door(&home).await;
+    tokio::time::sleep(Duration::from_secs(std::env::var("SECPAR_STAY").unwrap().parse().unwrap())).await;
+}
+
+/// The real thing: `SECPAR_WORKERD=<workerd of the pinned version> SECPAR_RENDEZVOUS=<bundled
+/// cloud/rendezvous/src/index.ts> cargo test -- --ignored the_whole_way`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn the_whole_way() {
+    let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+    let program = std::env::var("SECPAR_WORKERD").unwrap();
+    let _point = meeting_point(&program).await;
     let until = |home: Home, phase: &'static str| async move {
         for _ in 0..300 {
             let v = home.view();
@@ -229,6 +248,17 @@ mod straight {
         *home.0.tls.lock().unwrap() = fake.tls();
         let refused = tokio::time::timeout(Duration::from_millis(900), secpar_home::dial("lakeside")).await;
         assert!(!matches!(refused, Ok(Ok(_))));
+    }
+
+    /// The computer's own port, with the server behind it.
+    pub(super) async fn door(home: &Home) {
+        let made = rcgen::generate_simple_self_signed(vec!["host".into()]).unwrap();
+        let identity = Identity(made.cert.der().to_vec(), made.signing_key.serialize_der());
+        let agent = Agent::start(&identity, Arc::new(Mutex::new(Store)), Arc::new(Nobody), "127.0.0.1:0".parse().unwrap(), Duration::from_secs(5), None).await.unwrap();
+        agent.set_home(home.clone());
+        let outside = agent.listen_outside("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        agent.set_ways(vec![outside.addr.to_string()]);
+        std::mem::forget((outside, agent));
     }
 
     struct Store;

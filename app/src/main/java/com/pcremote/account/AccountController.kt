@@ -247,7 +247,7 @@ class AccountController(
         if (!state.value.ready || state.value.busy || session != null) return
         mutable.value = state.value.copy(busy = true, error = null)
         scope.launch {
-            val ok = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { serverAnswers(server ?: AccountServer.DEFAULT) }
+            val ok = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { (server ?: AccountServer.DEFAULT).let { HomeServer.forget(it); serverAnswers(HomeServer.base(it)) } }
             if (ok) AccountServer.use(server)
             mutable.value = state.value.copy(busy = false)
             done(if (ok) null else "Can't reach that server.")

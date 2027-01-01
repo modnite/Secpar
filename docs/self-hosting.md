@@ -1,6 +1,8 @@
 # Running your own Secpar server
 
-Secpar's own account server (accounts.secpar.win) is the default. Anyone can run their own instead:
+Secpar's own account server (accounts.secpar.win) is the default. Windows and Linux computers
+can run one from the app's settings, without any of this: see [account-server.md](account-server.md).
+This page is for running everything yourself with Docker:
 the account service, the relay that carries the apps' control messages, and optionally a video relay.
 The apps and hosts only ever talk to the one server they are set to.
 
@@ -40,7 +42,7 @@ Everything the server keeps (accounts, the signing key for friends' access, rela
 ## Point the apps at it
 
 On the sign-in screen of any Secpar app (Windows, Mac, Linux, Android), tap the server line under
-the sign-in button, enter the address and save. The app checks that a Secpar server answers there
+the sign-in button, enter the address and press Use. The app checks that a Secpar server answers there
 before it switches. Hosts follow the account they are linked to, so a host linked from an app on
 your server reports to your server and is reached through its relay.
 

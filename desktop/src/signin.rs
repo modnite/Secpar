@@ -125,6 +125,13 @@ impl Form {
         self.email = "a.rather.long.address.for.a.person@mail.home-server.example.org".into();
         if step != Step::SignIn { self.error = "Enter the six digit code from your authenticator app, or a backup code.".into(); }
         if matches!(step, Step::Code { .. }) { self.info = format!("Code sent to {}", self.email); }
+        // Somebody's app instead, as SECPAR_REVIEW_HOME names it.
+        if let Ok(name) = std::env::var("SECPAR_REVIEW_HOME") {
+            self.server = Some(secpar_network::server::home_origin(&name));
+            (self.email, self.server_text) = ("sam".into(), name);
+            self.error.clear();
+            if step == (Step::Code { reset: true }) { self.info = "The server's owner has your code".into(); }
+        }
     }
     pub fn email(&self) -> &str {
         self.email.trim()
@@ -469,5 +476,24 @@ mod tests {
         assert_eq!(f.done("server", Err("Can't reach that server.".into())), None);
         assert_eq!(f.step, Step::Server);
         assert_eq!(f.error, "Can't reach that server.");
+    }
+    #[test]
+    fn people_on_a_server_in_an_app_have_a_username_and_no_email() {
+        let mut f = Form { step: Step::Server, server_text: " Riverside ".into(), ..Form::default() };
+        let there = "https://riverside.home.secpar.win".to_string();
+        assert_eq!(f.check(), Some(Request::Server(Some(there.clone()))));
+        f.server = Some(there);
+        f.step = Step::SignUp;
+        (f.handle, f.password) = ("sam".into(), "long enough".into());
+        assert!(f.check().is_some(), "{}", f.error);
+        // Nothing to confirm, so the next thing is signing in.
+        assert_eq!(f.done("register", Ok(())), Some(Request::SignIn { email: "sam".into(), password: "long enough".into() }));
+        f.step = Step::Forgot;
+        f.email = "sam@example.com".into();
+        assert_eq!(f.check(), None);
+        f.email = "sam".into();
+        assert_eq!(f.check(), Some(Request::Forgot { email: "sam".into() }));
+        f.done("forgot", Ok(()));
+        assert_eq!((f.step, f.info.as_str()), (Step::Code { reset: true }, "The server's owner has your code"));
     }
 }
