@@ -22,6 +22,20 @@ sealed interface Msg {
     @Serializable @SerialName("hello") data class Hello(val v: Int, val token: String, val device: String) : Msg
     @Serializable @SerialName("ping") data object Ping : Msg
     @Serializable @SerialName("pong") data object Pong : Msg
+    /** Asks for [Ways] now and whenever they change. */
+    @Serializable @SerialName("ways.sub") data object WaysSub : Msg
+    /** Where the computer can be reached without help, `ip:port`. [pass]: see [Met.Known.pass]. */
+    @Serializable @SerialName("ways") data class Ways(val at: List<String>, val pass: String? = null) : Msg {
+        override fun toString() = "Ways(redacted)"
+    }
+    /** Asks for a room where the computer introduces this device to [pc]; the answer has the rest. */
+    @Serializable @SerialName("intro.room") data class IntroRoom(val pc: String, val dev: String? = null, val key: String? = null) : Msg {
+        override fun toString() = "IntroRoom(redacted)"
+    }
+    /** Tells the computer to wait for this device at another one. */
+    @Serializable @SerialName("intro.wait") data class IntroWait(val pc: String, val at: List<String>, val fp: String, val dev: String, val key: String) : Msg {
+        override fun toString() = "IntroWait(redacted)"
+    }
     @Serializable @SerialName("paired") data class Paired(val token: String, val pc: PcInfo) : Msg
     /** Asks a computer on the same network to trust this device, with no account (docs/protocol.md, Nearby). */
     @Serializable @SerialName("nearby") data class Nearby(val device: String) : Msg
@@ -36,7 +50,7 @@ sealed interface Msg {
      * First frame of a friend's socket: the one-time grant from the account service. [keep]: this app can
      * come back to a stream whose connection dropped. [back]: it does, with the word from its `welcome`.
      */
-    @Serializable @SerialName("guest") data class Guest(val grant: String, val device: String? = null, val keep: Boolean? = null, val back: String? = null) : Msg {
+    @Serializable @SerialName("guest") data class Guest(val grant: String, val device: String? = null, val keep: Boolean? = null, val back: String? = null, val pass: String? = null) : Msg {
         override fun toString() = "Guest(redacted)"
     }
     @Serializable @SerialName("welcome") data class Welcome(val v: Int = 1, val pc: PcInfo, val caps: List<String>, val locked: Boolean = false, val back: String? = null) : Msg {

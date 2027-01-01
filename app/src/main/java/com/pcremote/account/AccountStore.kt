@@ -34,6 +34,7 @@ class AccountStore(private val kv: KeyValue, private val box: SecretBox) {
         // Replacing a session must not expose grants issued to a previous native session.
         readSession()?.let { kv.put(ownedKey(it.user.id), null) }
         kv.put(ownedKey(session.user.id), null)
+        kv.put(FRIENDS, null)
         kv.put(SESSION, box.seal(json.encodeToString(StoredSession.serializer(),
             StoredSession(session.user.id, session.user.handle, session.token))))
     }
@@ -42,6 +43,7 @@ class AccountStore(private val kv: KeyValue, private val box: SecretBox) {
     fun clearSession(expected: AccountSession): Boolean {
         if (!matches(readSession(), expected)) return false
         kv.put(ownedKey(expected.user.id), null)
+        kv.put(FRIENDS, null)
         kv.put(SESSION, null)
         return true
     }
@@ -50,6 +52,7 @@ class AccountStore(private val kv: KeyValue, private val box: SecretBox) {
     @Synchronized
     fun clearSavedSession() {
         readSession()?.let { kv.put(ownedKey(it.user.id), null) }
+        kv.put(FRIENDS, null)
         kv.put(SESSION, null)
     }
 
@@ -80,6 +83,20 @@ class AccountStore(private val kv: KeyValue, private val box: SecretBox) {
         if (!matches(session(), expected)) return false
         writeGrants(expected, readGrants(expected).filterNot { it.computerId == computerId })
         return true
+    }
+
+    /** The last friends and friends' computers the service listed, for when it can't be reached. */
+    @Synchronized
+    fun friends(expected: AccountSession): KnownFriends = runCatching {
+        json.decodeFromString(KnownFriends.serializer(), box.open(kv.get(FRIENDS) ?: return KnownFriends()))
+            .takeIf { it.owner == expected.user.id }
+    }.getOrNull() ?: KnownFriends()
+
+    @Synchronized
+    fun saveFriends(expected: AccountSession, friends: List<Friend>, computers: List<FriendComputer>) {
+        if (!matches(readSession(), expected)) return
+        val now = KnownFriends(expected.user.id, friends, computers)
+        if (friends(expected) != now) kv.put(FRIENDS, box.seal(json.encodeToString(KnownFriends.serializer(), now)))
     }
 
     private fun readSession(): AccountSession? = runCatching {
@@ -137,6 +154,7 @@ class AccountStore(private val kv: KeyValue, private val box: SecretBox) {
 
     private companion object {
         const val SESSION = "secpar.account.session"
+        private const val FRIENDS = "secpar.account.friends"
         const val NEARBY = "secpar.nearby"
         val uuid = Regex("[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}")
         val token = Regex("[a-f0-9]{64}")
@@ -176,3 +194,6 @@ private data class StoredGrant(
         return OwnedAccess(computerId, PairedPc(id, name, hosts, port, fingerprint, token, macs, publicHost, relay))
     }
 }
+
+@Serializable
+data class KnownFriends(val owner: String = "", val friends: List<Friend> = emptyList(), val computers: List<FriendComputer> = emptyList())

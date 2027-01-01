@@ -13,9 +13,9 @@ Without FUSE, or to keep Secpar in one folder, use Secpar-Linux-x64-portable.tar
 
 The installer uses your user data directory and does not need administrator access. It installs the transparent triangle icon. Updates are checked in Secpar; the verified download is installed when you click Install update, then Secpar restarts. The installer waits for the old process before replacing the application.
 
-Sign in with the same account on the Linux computer and on the devices that connect to it. On the first stream, KDE asks you to choose a monitor and allow keyboard/pointer control. PipeWire and xdg-desktop-portal-kde must be running. Bundled GStreamer libraries provide hardware encoder candidates and an H264 software fallback; GPU drivers come from your distribution. System audio requires pipewire-pulse and pactl (libpulse on Arch-based systems). No microphone fallback is used. Your firewall must allow TCP 48999 and the negotiated UDP media port on your trusted LAN.
+Sign in with the same account on the Linux computer and on the devices that connect to it. On the first stream, KDE asks you to choose a monitor and allow keyboard/pointer control. PipeWire and xdg-desktop-portal-kde must be running. Bundled GStreamer libraries provide hardware encoder candidates and an H264 software fallback; GPU drivers come from your distribution. System audio requires pipewire-pulse and pactl (libpulse on Arch-based systems). No microphone fallback is used. Your firewall must allow TCP 48999 and the negotiated UDP media port on your trusted LAN, and TCP 48997 from everywhere for direct connections from outside.
 
-Linux hosting does not have the virtual display, router ports or capping games while streaming; those settings are hidden on Linux.
+Linux hosting does not have the virtual display or capping games while streaming; those settings are hidden on Linux.
 
 ## Pointer
 

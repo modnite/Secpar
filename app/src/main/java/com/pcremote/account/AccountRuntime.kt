@@ -24,6 +24,13 @@ class AccountRuntime private constructor(ctx: Context) {
             check(prefs.edit().putString(key, value).commit()) { "Could not save account access" }
         }
     }, KeystoreBox)
+    init {
+        val met = ctx.applicationContext.getSharedPreferences("secpar_met", Context.MODE_PRIVATE)
+        com.pcremote.agent.Met.keepIn(object : KeyValue {
+            override fun get(key: String) = met.getString(key, null)
+            override fun put(key: String, value: String?) { met.edit().putString(key, value).apply() }
+        }, KeystoreBox)
+    }
     init { Avatars.dir = java.io.File(ctx.applicationContext.filesDir, "avatars") }
     val controller = AccountController(store, scope, "Secpar Android (${Build.MODEL})", pair = { uri ->
         val pin = "%04d".format(java.util.Locale.ROOT, SecureRandom().nextInt(10_000))

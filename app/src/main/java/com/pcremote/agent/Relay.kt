@@ -32,10 +32,41 @@ data class RelayInfo(val url: String, val pc: String, val dev: String, val ticke
 /** The pseudo-host that means "through the rendezvous Worker"; always tried last. */
 const val RELAY_HOST = "@relay"
 
-/** Direct hosts go to the pinned WSS factory; [RELAY_HOST] opens a Worker socket instead. */
-class RoutingWs(private val relay: RelayInfo?, private val direct: WsFactory = OkHttpWs) : WsFactory {
-    override fun open(host: String, port: Int, fingerprint: String, listener: WsListener): Ws =
-        if (host == RELAY_HOST && relay != null) RelayWs.open(relay, listener) else direct.open(host, port, fingerprint, listener)
+/** Starts of the pseudo-hosts for what [Met] remembers: an address the computer gave, and a computer that introduces. */
+private const val KNOWN_HOST = "@known "
+private const val INTRO_HOST = "@intro "
+
+/** Ways beyond the local network that need no meeting point. They all start at once. */
+fun farHosts(fingerprint: String): List<String> =
+    Met.get(fingerprint).at.filter(Met::isPublic).map { KNOWN_HOST + it } + introHosts(fingerprint)
+fun introHosts(fingerprint: String): List<String> = Met.introducers(fingerprint).map { INTRO_HOST + it.fingerprint }
+fun isFar(host: String) = host.startsWith(KNOWN_HOST) || host.startsWith(INTRO_HOST)
+
+/** Opens every kind of host. [relay] opens the meeting point, [pc] is the computer's id there. */
+class RoutingWs(private val pc: String, private val relay: ((WsListener) -> Ws)?, private val direct: WsFactory = OkHttpWs) : WsFactory {
+    constructor(pc: PairedPc) : this(pc.relay?.pc ?: pc.id, pc.relay?.let { r -> { l -> RelayWs.open(r, l) } })
+
+    override fun open(host: String, port: Int, fingerprint: String, listener: WsListener): Ws = when {
+        host == RELAY_HOST && relay != null -> SealedWs.open(fingerprint, listener, relay)
+        host.startsWith(KNOWN_HOST) -> host.removePrefix(KNOWN_HOST).let { direct.open(it.substringBeforeLast(':'), it.substringAfterLast(':').toInt(), fingerprint, listener) }
+        host.startsWith(INTRO_HOST) -> introduced(host.removePrefix(INTRO_HOST), fingerprint, listener)
+        else -> direct.open(host, port, fingerprint, listener)
+    }
+
+    private fun introduced(by: String, fingerprint: String, listener: WsListener): Ws {
+        val i = Met.introducers(fingerprint).firstOrNull { it.fingerprint == by }
+        val key = i?.let { RelayInfo.b64url(it.room.key) }
+        if (i == null || key == null) { listener.onFailure(java.io.IOException("no introducer"), false); return Gone }
+        val url = RelayInfo("wss://${i.at}", pc, i.room.dev, key).phoneUrl(System.currentTimeMillis() / 1000)
+        // Never open: an introducer is only a go-between.
+        return SealedWs(fingerprint, listener, oldHost = { listener.onFailure(java.io.IOException("no sealed connection"), false) }) { OkHttpWs.openUrl(url, by, it) }
+    }
+
+    private object Gone : Ws {
+        override fun send(text: String) = false
+        override fun send(bytes: ByteArray) = false
+        override fun close() {}
+    }
 }
 
 object RelayWs {

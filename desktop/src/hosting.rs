@@ -220,7 +220,7 @@ impl Panel {
                 Vec::new()
             },
             // Nothing until the host answers: a host that never does must not show the sample's values.
-            settings: if !sample || review_host() == "down" { Value::Null } else { json!({"config":{"autostart":true,"display":if std::env::var("SECPAR_REVIEW_STRESS").is_ok_and(|s| s.contains("long")) { "d1" } else { "" },"max_quality":"auto","encoder":{"backend":"auto","preset":"fast"},"allow_files":true,"allow_file_edits":true,"allow_clip":true,"allow_mic":false,"allow_cam":false,"friends":true,"anywhere":false,"virtual_display":true,"virtual_size":"1920x1080","cap_games":std::env::var_os("SECPAR_REVIEW_CAP_GAMES_OFF").is_none(),"relay_for_others":true,"relay_upload_mbps":10,"relay_monthly_gb":100},"relay":{"state":"on","relaying":2,"month_bytes":3_400_000_000u64},"vdd":true,"displays":[{"id":"d1","name":"Generic Ultrawide Gaming Monitor (HDMI 2.1) on NVIDIA GeForce RTX"}],"encoders":review_encoders(),"pad":{"ok":true,"text":"Gamepad ready"},"mic":{"ok":true,"text":"Apps see it as Secpar Microphone"},"cam":{"ok":true,"text":"Apps see it as Secpar Camera"}}) },
+            settings: if !sample || review_host() == "down" { Value::Null } else { json!({"config":{"autostart":true,"display":if std::env::var("SECPAR_REVIEW_STRESS").is_ok_and(|s| s.contains("long")) { "d1" } else { "" },"max_quality":"auto","encoder":{"backend":"auto","preset":"fast"},"allow_files":true,"allow_file_edits":true,"allow_clip":true,"allow_mic":false,"allow_cam":false,"friends":true,"anywhere":false,"direct_connections":true,"virtual_display":true,"virtual_size":"1920x1080","cap_games":std::env::var_os("SECPAR_REVIEW_CAP_GAMES_OFF").is_none(),"relay_for_others":true,"relay_upload_mbps":10,"relay_monthly_gb":100},"relay":{"state":"on","relaying":2,"month_bytes":3_400_000_000u64},"vdd":true,"displays":[{"id":"d1","name":"Generic Ultrawide Gaming Monitor (HDMI 2.1) on NVIDIA GeForce RTX"}],"encoders":review_encoders(),"pad":{"ok":true,"text":"Gamepad ready"},"mic":{"ok":true,"text":"Apps see it as Secpar Microphone"},"cam":{"ok":true,"text":"Apps see it as Secpar Camera"}}) },
             error: String::new(),
             missed: 0,
             failed: (sample && review_host() == "failed").then(|| ("Controller setup was cancelled".into(), true)),
@@ -518,6 +518,15 @@ impl Panel {
                 self.devices_ui(ui, &config);
                 self.setting_toggle(ui, &config, "previews", "Desktop preview", TIP_PREVIEW);
             });
+            if config.get("direct_connections").is_some() {
+                design::group(ui, "Network", |ui| {
+                    let mut on = config["direct_connections"].as_bool() == Some(true);
+                    if design::tip(ui, TIP_DIRECT, |ui| design::switch_row(ui, &mut on, "Direct connections")) {
+                        // The ports an older version's UPnP switch opened close with it.
+                        self.send(Command::Patch(if on { json!({"direct_connections": true}) } else { json!({"direct_connections": false, "anywhere": false}) }));
+                    }
+                });
+            }
             if config.get("relay_for_others").is_some() { design::group(ui, "Community", |ui| self.relay_ui(ui, &config)); }
             design::group(ui, "Startup", |ui| {
                 self.setting_toggle(ui, &config, "autostart", "Start in tray", TIP_TRAY);
@@ -791,10 +800,18 @@ impl Panel {
                 self.devices_ui(ui, &config);
                 self.setting_toggle(ui,&config,"previews","Desktop preview",TIP_PREVIEW);
             });
+            if config.get("direct_connections").is_some() {
+                design::group(ui, "Network", |ui| {
+                    let mut on = config["direct_connections"].as_bool() == Some(true);
+                    if design::tip(ui, TIP_DIRECT, |ui| design::switch_row(ui, &mut on, "Direct connections")) {
+                        // The ports an older version's UPnP switch opened close with it.
+                        self.send(Command::Patch(if on { json!({"direct_connections": true}) } else { json!({"direct_connections": false, "anywhere": false}) }));
+                    }
+                });
+            }
             if config.get("relay_for_others").is_some() { design::group(ui, "Community", |ui| self.relay_ui(ui, &config)); }
             design::group(ui, "Startup", |ui| {
                 self.setting_toggle(ui,&config,"autostart","Start in tray",TIP_TRAY);
-                self.setting_toggle(ui,&config,"anywhere","UPnP",TIP_UPNP);
                 if let Some(ok @ false) = self.settings["pad"]["ok"].as_bool() {
                     let setup = self.settings["pad"]["setup"].as_bool() == Some(true);
                     ui.horizontal(|ui| {
@@ -895,6 +912,7 @@ const TIP_CLIP: &str = "Copy on one computer, paste on the other.";
 const TIP_DEVICES: &str = "Devices can send their microphone and camera here. Apps see them as Secpar Microphone and Secpar Camera.";
 const TIP_PREVIEW: &str = "Your devices and friends see a still of this desktop in their Computers list.";
 const TIP_TRAY: &str = "Secpar starts with this computer and waits in the tray.";
+const TIP_DIRECT: &str = "Your devices and friends reach this computer straight over the internet. Secpar asks the router for a port.";
 const TIP_RELAY: &str = "Forwards other people's encrypted streams when they can't connect directly. Pauses while this computer streams.";
 /// The relay's state under its limits: (working?, text). None before the host has said.
 fn relay_status(v: &Value) -> Option<(bool, String)> {
@@ -912,7 +930,6 @@ fn relay_status(v: &Value) -> Option<(bool, String)> {
         _ => return None,
     })
 }
-const TIP_UPNP: &str = "Asks your router to open a port, so devices outside your network can connect directly.";
 /// Review samples: the GPU in SECPAR_REVIEW_ENCODER (nvenc, amf or qsv) is the one available.
 fn review_encoders() -> Value {
     let gpu = std::env::var("SECPAR_REVIEW_ENCODER").unwrap_or_else(|_| "nvenc".into());

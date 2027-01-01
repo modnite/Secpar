@@ -80,7 +80,10 @@ object NoDelaySockets : javax.net.SocketFactory() {
 object OkHttpWs : WsFactory {
     private val base = OkHttpClient.Builder().socketFactory(NoDelaySockets).build()
 
-    override fun open(host: String, port: Int, fingerprint: String, listener: WsListener): Ws {
+    override fun open(host: String, port: Int, fingerprint: String, listener: WsListener): Ws = openUrl(wsUrl(host, port), fingerprint, listener)
+
+    /** Any address of the computer with this certificate. */
+    fun openUrl(url: String, fingerprint: String, listener: WsListener): Ws {
         val tm = PinnedTrust.trustManager(fingerprint)
         val client = base.newBuilder()
             .sslSocketFactory(PinnedTrust.sslSocketFactory(tm), tm)
@@ -88,7 +91,7 @@ object OkHttpWs : WsFactory {
             .connectTimeout(2, TimeUnit.SECONDS)
             .readTimeout(0, TimeUnit.MILLISECONDS)
             .build()
-        val ws = client.newWebSocket(Request.Builder().url(wsUrl(host, port)).build(), object : WebSocketListener() {
+        val ws = client.newWebSocket(Request.Builder().url(url).build(), object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) = listener.onOpen()
             override fun onMessage(webSocket: WebSocket, text: String) = listener.onText(text)
             override fun onMessage(webSocket: WebSocket, bytes: ByteString) = listener.onBinary(bytes.toByteArray())
@@ -121,6 +124,10 @@ class AgentConnection(
     private val scope: CoroutineScope,
     private val factory: WsFactory = OkHttpWs,
     private val continueAfterPinMismatch: Boolean = false,
+    /** This person's own computer, not a friend's. */
+    private val own: Boolean = true,
+    /** Further ways that start together with the first host (see [farHosts]), asked for at every try. */
+    private val far: () -> List<String> = { emptyList() },
 ) {
     private val _state = MutableStateFlow<AgentState>(AgentState.Closed)
     val state: StateFlow<AgentState> = _state
@@ -188,21 +195,25 @@ class AgentConnection(
     /**
      * Tries [hosts] in order, but never waits more than [STAGGER_MS] on a silent one before starting
      * the next, so a dead address costs a fraction of a second instead of its whole timeout. The
-     * first to open wins. The relay only starts once every direct address has answered.
+     * first to open wins. What is remembered of the computer starts at once beside them. The relay
+     * only starts once all of them have answered, or after a second.
      */
     private suspend fun connectAny(): Ws? = coroutineScope {
         val tries = ArrayList<Try>()
         val waiting = ArrayList<Try>()
         fun abandon(except: Try?) = tries.forEach { if (it !== except) { it.result.cancel(); it.ws.close() } }
         fun failed(reason: FailReason): Ws? { nextSession(); abandon(null); if (!returning) _state.value = AgentState.Failed(reason); return null }
-        fun win(t: Try): Ws { abandon(t); session = t.id; ws = t.ws; connectedHost = t.host; return t.ws }
+        fun win(t: Try): Ws { abandon(t); session = t.id; ws = t.ws; connectedHost = if (isFar(t.host)) RELAY_HOST else t.host
+            if (fingerprint.isNotBlank() && (t.host == RELAY_HOST || isFar(t.host))) Met.came(fingerprint, t.host == RELAY_HOST)
+            return t.ws
+        }
 
         /** Waits up to [limit] ms for a connection to open. Null: none did (all answered, or time ran out). */
-        suspend fun settle(limit: Long): Try? {
+        suspend fun settle(limit: Long, enough: () -> Boolean = { waiting.isEmpty() }): Try? {
             var won: Try? = null
             var certMismatch = false
             withTimeoutOrNull(limit) {
-                while (waiting.isNotEmpty()) {
+                while (!enough()) {
                     for (t in waiting.toList()) {
                         if (!t.result.isCompleted) continue
                         waiting.remove(t)
@@ -210,12 +221,13 @@ class AgentConnection(
                             Open.OK -> { won = t; return@withTimeoutOrNull }
                             // No authentication is sent before pinned TLS opens. An overlapping LAN
                             // address may belong to another machine; try the next pinned route safely.
-                            Open.MISMATCH -> { t.ws.close(); certMismatch = true; if (!continueAfterPinMismatch) return@withTimeoutOrNull }
+                            // The address it had before is another computer's now.
+                            Open.MISMATCH -> if (isFar(t.host)) t.ws.close() else { t.ws.close(); certMismatch = true; if (!continueAfterPinMismatch) return@withTimeoutOrNull }
                             Open.REFUSED -> t.ws.close()
                         }
                     }
                     if (won != null || (certMismatch && !continueAfterPinMismatch)) return@withTimeoutOrNull
-                    if (waiting.isEmpty()) return@withTimeoutOrNull
+                    if (enough()) return@withTimeoutOrNull
                     select<Unit> { waiting.forEach { t -> t.result.onAwait { } } }
                 }
             }
@@ -223,23 +235,39 @@ class AgentConnection(
             return won
         }
 
-        mismatched = false
-        for (h in hosts) {
-            if (closed) { abandon(null); return@coroutineScope null }
-            if (h == RELAY_HOST) settle(Long.MAX_VALUE)?.let { return@coroutineScope win(it) }
-            if (mismatched) return@coroutineScope failed(FailReason.CERT_MISMATCH)
+        fun start(h: String): Try {
             val id = ids.incrementAndGet()
             val opened = CompletableDeferred<Open>()
             val socket = factory.open(h, port, fingerprint, listenerFor(id, opened))
+            val limit = when { h == RELAY_HOST -> 8_000L; isFar(h) -> 5_000L; else -> 2_000L }
             val t = Try(id, h, socket, async {
-                withTimeoutOrNull(if (h == RELAY_HOST) 8_000 else 2_000) { opened.await() } ?: run {
+                withTimeoutOrNull(limit) { opened.await() } ?: run {
                     opened.complete(Open.REFUSED) // a late onOpen for this attempt is ignored
                     Open.REFUSED
                 }
             })
             tries += t
             waiting += t
-            settle(if (h == hosts.last()) Long.MAX_VALUE else STAGGER_MS)?.let { return@coroutineScope win(it) }
+            return t
+        }
+
+        /** Every address on this network has answered. */
+        fun near() = waiting.none { !isFar(it.host) }
+
+        mismatched = false
+        val begun = System.nanoTime()
+        far().forEach(::start)
+        for (h in hosts) {
+            if (closed) { abandon(null); return@coroutineScope null }
+            if (h == RELAY_HOST && waiting.isNotEmpty()) {
+                // It was the last to work: only this network gets a moment first.
+                val last = Met.get(fingerprint).far
+                val left = (if (last) LAN_MS else FAR_MS) - (System.nanoTime() - begun) / 1_000_000
+                if (left > 0) settle(left) { if (last) near() else waiting.isEmpty() }?.let { return@coroutineScope win(it) }
+            }
+            if (mismatched) return@coroutineScope failed(FailReason.CERT_MISMATCH)
+            start(h)
+            (if (h == hosts.last()) settle(Long.MAX_VALUE) else settle(STAGGER_MS, ::near))?.let { return@coroutineScope win(it) }
             if (mismatched) return@coroutineScope failed(FailReason.CERT_MISMATCH)
         }
         // the relay is last, so settle() above already waited for the direct ones when it came up
@@ -257,6 +285,7 @@ class AgentConnection(
             rxSincePing = true; rxSinceCheck = true
             val m = Wire.decode(s) ?: return
             if (m is Msg.Remote) _remote.value = m
+            if (m is Msg.Ways || m is Msg.IntroRoom) { Met.heard(fingerprint, m); return }
             if (m is Msg.Lock) _locked.value = m.locked
             if (m is Msg.Error && handshake == null && m.code in HOST_ENDED) endedByHost = m.code
             if (m is Msg.Error && handshake == null && m.code == "guest_ended") guestBack = null
@@ -391,6 +420,7 @@ class AgentConnection(
     @Synchronized
     private fun online(pc: PcInfo, caps: Set<String>) {
         _state.value = AgentState.Online(pc, caps).also { lastOnline = it }
+        Met.greet(fingerprint, pc.id, own, caps).forEach { ws?.send(Wire.encode(it)) }
         padKindFor(com.pcremote.settings.PadKinds.current, caps)?.let { ws?.send(Wire.encode(it)) }
         pingJob?.cancel()
         val id = session
@@ -448,7 +478,11 @@ class AgentConnection(
         _state.value = AgentState.Connecting
         val s = connectAny() ?: return
         this.device = device
-        when (val r = exchange(s, Msg.Guest(grant, device.takeIf { it.isNotBlank() }, keep = true))) {
+        // Without a grant the account service is down: what the computer gave this device before counts.
+        val pass = if (grant.isEmpty()) Met.get(fingerprint).pass.takeIf { it.isNotEmpty() } else null
+        var r = exchange(s, Msg.Guest(grant, device.takeIf { it.isNotBlank() }, keep = true, pass = pass))
+        if (r is Msg.NearbyWaiting) r = answer(NEARBY_WAIT_MS) // the owner is being asked there
+        when (r) {
             is Msg.Welcome -> { guestBack = r.back?.takeIf { it.isNotEmpty() && it.length <= 100 }; _locked.value = r.locked; online(r.pc, r.caps.toSet()) }
             is Msg.Error -> fail(r.code, s, r.msg)
             else -> fail(null, s)
@@ -526,7 +560,7 @@ class AgentConnection(
 
     companion object {
         /** A connection to a paired PC: its LAN/public hosts, then the rendezvous relay. */
-        fun forPc(pc: PairedPc, scope: CoroutineScope) = AgentConnection(pc.allHosts, pc.port, pc.fingerprint, scope, RoutingWs(pc.relay), continueAfterPinMismatch = pc.accountOwner != null)
+        fun forPc(pc: PairedPc, scope: CoroutineScope) = AgentConnection(pc.allHosts, pc.port, pc.fingerprint, scope, RoutingWs(pc), continueAfterPinMismatch = pc.accountOwner != null, far = { farHosts(pc.fingerprint) })
             .also { it.endKey = pc.id }
 
         private val hostEnded = java.util.concurrent.ConcurrentHashMap<String, AgentState.Online>()
@@ -545,6 +579,9 @@ class AgentConnection(
         private const val PING_MS = 10_000L
         private const val CHECK_MS = 4_000L
         private const val STAGGER_MS = 200L
+        /** How long the ways without the meeting point have before it is asked. */
+        private const val FAR_MS = 1_000L
+        private const val LAN_MS = 300L
         private const val HANDSHAKE_TIMEOUT_MS = 8_000L
         /** The host waits two minutes for its owner; a little longer here. */
         const val NEARBY_WAIT_MS = 125_000L

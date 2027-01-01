@@ -23,6 +23,7 @@ reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no
 
 [dev-dependencies]
 rcgen = { version = "0.14.10", default-features = false, features = ["ring"] }
+secpar-host-core = { path = "../secpar-host-core" }
 tokio = { version = "1.53.3", features = ["test-util"] }
 
 [profile.dev.package.reed-solomon-erasure]

@@ -65,6 +65,7 @@ mod stream_menu;
 mod switch;
 mod icons;
 mod local_host;
+mod met_store;
 #[cfg(windows)]
 mod native_window;
 #[cfg(all(windows, feature = "windows-software-ui"))]
@@ -245,6 +246,7 @@ pub fn offer_file(path: String) -> Result<(), String> {
 
 /// A second display in its own window (`--view`, started by the main window).
 pub fn run_viewer() -> eframe::Result {
+    met_store::start(false);
     viewer::run()
 }
 
@@ -255,6 +257,7 @@ static RETURN_TO_COLD_TRAY: std::sync::atomic::AtomicBool = std::sync::atomic::A
 
 pub fn run() -> eframe::Result {
     let _ = rustls::crypto::ring::default_provider().install_default();
+    met_store::start(true);
     let rgba = image::load_from_memory(include_bytes!("../../assets/branding/secpar-icon.png"))
         .expect("Secpar icon")
         .to_rgba8();

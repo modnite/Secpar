@@ -11,10 +11,11 @@ How the phone reaches the PC from outside the home network. The pieces:
 
 **Both sides must match this file.**
 
-## Order of attempts (phone)
-1. **LAN:** the mDNS address, then the stored LAN hosts (direct TLS agent on 47999).
-2. **Public:** the PC's public host (UPnP-mapped 47999), when known.
-3. **Rendezvous:** used when 1 and 2 fail within 4 s. The agent protocol runs unchanged over the Worker.
+## Order of attempts
+1. **At once, together:** the addresses on the local network, the last public addresses the PC gave ("Ways"), and up to three computers that can introduce the device to it ("Introductions"). The first to open wins.
+2. **Rendezvous:** after 1 s, or sooner when all of those failed. When it was the last way that worked it gets its turn at once (desktop) or after 300 ms for the local network (Android).
+
+The file connection of the desktop app waits 3 s before it asks an introducer, which passes along at most 1.5 MB/s.
 
 The PRS stream always tries direct UDP first: candidates plus punching. It falls back to TURN without an authenticated packet: 0.7 s after the first `stream.ready` when the control connection came through the Worker, else after 3 s (Android 2.5 s).
 
@@ -69,6 +70,40 @@ The phone stores it with the paired PC.
   - The host reconnects with backoff (1, 2, 5, 10, 30 s) whenever its socket drops.
   - A new host socket replaces the old one, and the Worker closes every phone connection of the old one.
 - **Trust:** the agent's own `hello`/token auth runs inside the relay as usual. The Worker sees the agent messages (it's the user's own Cloudflare account).
+
+## Sealed connections (cap `seal`)
+Whoever passes a connection along (the Worker, or a computer that introduces) sees only sealed bytes. That includes the stream key in `stream.ready`.
+
+- The device starts TLS with the PC's own certificate inside the passed-along WebSocket. Its first message is `{"t":"guest","grant":"","seal":"<base64url, no padding>"}` with the first TLS bytes. The host answers `{"t":"welcome","seal":"<base64url>"}` with its first TLS bytes. After that both send TLS bytes in binary messages of at most 64 KB.
+- Inside TLS are WebSocket frames (RFC 6455) without the HTTP part. The device masks. The agent protocol runs there unchanged.
+- The device accepts only the certificate fingerprint it has from the account or from pairing.
+- A host from before sealed connections answers with an error. The device then connects once more without a seal, and remembers that. Once a certificate has taken a sealed connection, or listed `seal`, it never gets an open one again. So the first contact with an older host is readable for the Worker, as it always was.
+- Cost: one more round trip through the Worker.
+
+## Ways (cap `intro`)
+The host listens on TCP 48997 for connections from outside (`direct_connections`, on by default). Nothing that arrives there counts as the local network. At most 24 connections that have not said who they are stay open, for 10 s each.
+
+- It asks the router for a port (UPnP, then NAT-PMP) every 30 minutes. The outer port is between 20000 and 48000 and always the same for one PC. Public IPv6 addresses are used as they are.
+- Device → host `{"t":"ways.sub"}`. Host → device `{"t":"ways","at":["203.0.113.5:31234"],"pass":"..."}`, now and whenever they change. An empty list means the host can't tell right now, and the device keeps the old one.
+
+## Introductions (cap `intro`)
+Computer A can connect a device to computer B when both are paired with that device.
+
+- Device → A `{"t":"intro.room","pc":"<B>"}`. A answers with `{"t":"intro.room","pc":"<B>","dev":"...","key":"<base64url>"}`. The key is derived from the device's own ticket on A.
+- Device → B `{"t":"intro.wait","pc":"<A>","at":[...],"fp":"<A's certificate>","dev":"...","key":"..."}`. B then waits at A: `/v1/host?pc&dev&ts&sig` on A's agent port, pinned to A's certificate.
+- The device later asks for B at A: `/v1/phone?pc=<B>&dev&ts&sig`. A passes messages along. B takes only sealed connections there.
+- Removing the device on A ends its rooms.
+- The computers of two friends never hear of each other. At least one of A and B is the device owner's own.
+
+An introduction needs one computer that can be reached from outside. When no router lets connections in, the Worker is still needed.
+
+## Friends while the accounts are down
+Only for answers of 500 and above, or none at all.
+
+- The host keeps its last friend list and uses it for up to 7 days. Running sessions stay. It asks the accounts again all the time, and their next answer counts at once.
+- A friend's device gets a pass with `ways`. It is valid for 30 days and renewed on every connection. It sends the pass in `{"t":"guest","grant":"","pass":"..."}`, and the host takes it only while it can't reach the accounts itself.
+- A friend set to "ask" makes the host ask its owner. The device gets `nearby.waiting` and waits up to 125 s.
+- There are no TURN credentials then, so two strict routers get no video.
 
 ## Stream candidates (additions to `docs/stream-protocol.md`)
 - **`stream.start`** gains `"cands":["ip:port",…]`: the phone's own PRS socket addresses (local, plus STUN-reflexive).

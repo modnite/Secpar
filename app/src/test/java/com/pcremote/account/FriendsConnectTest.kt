@@ -326,6 +326,29 @@ class FriendsConnectTest {
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun `with the service down a computer that knows this device still opens`() = runTest {
+        com.pcremote.agent.Met.forgetAll()
+        val pin = "c".repeat(64)
+        val service = Service(emptyList()).apply { requestError = AccountError.NETWORK }
+        val opened = mutableListOf<Opened>()
+        val c = signedIn(service) { grant, _, permissions, id -> opened += Opened(grant, permissions, id); "guest:$id" }
+        var route: String? = null
+        c.connectFriend(friendComputer, listOf("view")) { route = it }; runCurrent()
+        assertNull("never on it before", route)
+        assertNotNull(c.state.value.error)
+        com.pcremote.agent.Met.ledTo(pin, "pc_1", com.pcremote.agent.Met.Friend(computer, "https://relay.example.com", setOf("view", "audio")))
+        com.pcremote.agent.Met.heard(pin, com.pcremote.agent.Msg.Ways(emptyList(), "pass"))
+        c.dismissError()
+        c.connectFriend(friendComputer, listOf("view")) { route = it }; runCurrent()
+        assertNotNull(route)
+        assertEquals("", opened.single().grant.grant)
+        assertEquals(pin, opened.single().grant.fingerprint)
+        assertEquals(setOf("view", "audio"), opened.single().permissions)
+        assertNull(c.state.value.error)
+        com.pcremote.agent.Met.forgetAll()
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
     @Test fun `refresh lists the friends' computers`() = runTest {
         val c = signedIn(Service(listOf(AccessRequest(request, "pending", 9999, emptyList()))), null)
         assertEquals(listOf(friendComputer), c.state.value.friendComputers)

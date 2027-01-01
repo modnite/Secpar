@@ -9,7 +9,8 @@ use windows::Win32::System::Variant::{VariantClear, VARIANT, VT_DISPATCH};
 const TCP: i32 = 6;
 const UDP: i32 = 17;
 /// Paired devices reach the host here (TLS, token-authenticated) and stream over UDP.
-const PORT: &str = "48999";
+/// Direct connections from outside (secpar_host_core::outside), and this network's devices.
+const PORTS: &str = "48997,48999";
 
 /// Makes sure the rules called `name` let devices reach `program`. True when it changed something.
 pub fn allow(name: &str, program: &str) -> Result<bool, String> {
@@ -29,7 +30,7 @@ pub fn allow(name: &str, program: &str) -> Result<bool, String> {
                 rule.SetApplicationName(&BSTR::from(program))?;
                 rule.SetProtocol(protocol)?;
                 if protocol == TCP {
-                    rule.SetLocalPorts(&BSTR::from(PORT))?;
+                    rule.SetLocalPorts(&BSTR::from(PORTS))?;
                 }
                 rule.SetDirection(NET_FW_RULE_DIR_IN)?;
                 rule.SetAction(NET_FW_ACTION_ALLOW)?;
@@ -99,6 +100,6 @@ fn fits(rule: &INetFwRule, program: &str, protocol: i32) -> windows::core::Resul
             && rule.Action()? == NET_FW_ACTION_ALLOW
             && rule.Profiles()? == NET_FW_PROFILE2_ALL.0
             && rule.ApplicationName()?.to_string().eq_ignore_ascii_case(program)
-            && if protocol == TCP { ports == PORT } else { ports.is_empty() || ports == "*" })
+            && if protocol == TCP { ports.split(',').map(str::trim).eq(PORTS.split(',')) } else { ports.is_empty() || ports == "*" })
     }
 }

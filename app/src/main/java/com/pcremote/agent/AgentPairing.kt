@@ -13,7 +13,7 @@ data class AgentPaired(val token: String, val pc: PcInfo, val host: String, val 
 /** Pairs this device with a computer the account owns. The connection is closed afterwards. */
 suspend fun agentPair(scope: CoroutineScope, uri: PairUri, device: String, pin: String, preferLan: Boolean = false): Result<AgentPaired> {
     val factory = WsFactory { host, port, fp, listener ->
-        if (host == RELAY_HOST && uri.relayUrl != null) RelayWs.openUrl(uri.relayUrl, listener)
+        if (host == RELAY_HOST && uri.relayUrl != null) SealedWs.open(fp, listener) { RelayWs.openUrl(uri.relayUrl, it) }
         else OkHttpWs.open(host, port, fp, listener)
     }
     // Links with a relay try it first unless the caller prefers the LAN.

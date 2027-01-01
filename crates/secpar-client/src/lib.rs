@@ -6,6 +6,7 @@ pub mod files;
 mod gaps;
 mod input_log;
 mod lossy;
+pub mod met;
 mod moved;
 pub mod pairing;
 pub mod receiver;

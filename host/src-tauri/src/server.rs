@@ -58,6 +58,14 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         tokio::spawn(async move { *net.lock().unwrap() = net::apply_now(true).await });
     }
     let agent = crate::agent::Agent::start(&identity, store.clone(), host, "0.0.0.0:48999".parse()?, Duration::from_secs(30)).await?;
+    agent.wait_at_saved(dir.join("introductions.json"));
+    {
+        let (s, pc) = (store.clone(), store.lock().unwrap().pc_id().to_string());
+        tokio::spawn(secpar_host_core::outside::run(agent.clone(), pc, move || s.lock().unwrap().config().direct_connections, crate::log::line));
+    }
+    if let Ok(account) = &account {
+        account.keep_friends(dir.join("friends.json"));
+    }
     if let Some(url) = remote::url() {
         tokio::spawn(remote::rendezvous::run(agent.clone(), store.clone(), url.into()));
         // Friends connect through the account server's relay: Secpar's own, or a self-hosted one.

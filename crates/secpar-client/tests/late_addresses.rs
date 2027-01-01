@@ -22,12 +22,12 @@ async fn pair(caps: &[&str]) -> (Host, Connected) {
         async { tokio_tungstenite::accept_async(listener.accept().await.unwrap().0).await.unwrap() },
         async {
             let tcp = TcpStream::connect(at).await.unwrap();
-            tokio_tungstenite::client_async(format!("ws://{at}/"), MaybeTlsStream::Plain(tcp)).await.unwrap().0
+            tokio_tungstenite::client_async(format!("ws://{at}/"), secpar_client::control::Io::from(MaybeTlsStream::Plain(tcp))).await.unwrap().0
         }
     );
     let computer = Computer { id: "test".into(), name: "test".into(), hosts: vec![], port: 1, fingerprint: [0; 32], token: String::new(), relay: None };
     let caps = caps.iter().map(|c| c.to_string()).collect();
-    (host, Connected { socket: client, computer, direct_host: None, caps, route_log: vec![], relay_learned: false, back: None, macs: vec![] })
+    (host, Connected { socket: client, computer, direct_host: None, caps, route_log: vec![], relay_learned: false, back: None, introduced: false, macs: vec![] })
 }
 
 async fn next(host: &mut Host, t: &str) -> Value {

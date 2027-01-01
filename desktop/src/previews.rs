@@ -428,7 +428,8 @@ async fn watch_one(target: Target, stop: Arc<Notify>, live: Arc<AtomicBool>, uns
     if on && control::send(&mut conn.socket, picture_request(true)).await.is_err() {
         return;
     }
-    let mut offer = handoffs().offer(&target.key);
+    // One that another computer passes along is too slow for files: they get their own.
+    let mut offer = handoffs().offer(&if conn.introduced { format!("introduced {}", target.key) } else { target.key.clone() });
     // A control ping every two seconds: the host answers pong, and the round trip feeds the bars.
     let mut probe = tokio::time::interval(PING_EVERY);
     probe.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
