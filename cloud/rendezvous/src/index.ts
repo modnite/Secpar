@@ -3,6 +3,7 @@
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import { b64urlDecode, freshTs, hostSig, phoneSig, sameHex } from "./auth";
 import { turnCredentials } from "./turn";
+import { claimed, homeRoom, MAX_JOINED, MAX_JOINED_FROM_ONE } from "./home";
 import { firstFrameOk, isWelcome, MAX_GUESTS, MAX_PENDING_GUESTS, PENDING_SECONDS } from "./guest";
 
 export interface Env {
@@ -26,6 +27,11 @@ export class Turn extends WorkerEntrypoint<Env> {
 export default {
   async fetch(req: Request, env: Env): Promise<Response> {
     const url = new URL(req.url);
+    if (url.pathname === "/v1/home" || url.pathname === "/v1/join") {
+      const room = homeRoom(url.searchParams.get("name") ?? "");
+      if (!room) return new Response("bad name", { status: 400 });
+      return env.ROOM.get(env.ROOM.idFromName(room)).fetch(req);
+    }
     if (!["/v1/host", "/v1/phone", "/v1/guest", "/v1/turn"].includes(url.pathname)) {
       return new Response("PC Remote rendezvous", { status: url.pathname === "/" ? 200 : 404 });
     }
@@ -63,6 +69,9 @@ export class Room extends DurableObject<Env> {
     const pc = q("pc")!;
     const ts = q("ts");
     const now = Math.floor(Date.now() / 1000);
+    if (url.pathname === "/claims") return this.claims(now);
+    if (url.pathname === "/v1/join") return this.join(req);
+    if (url.pathname === "/v1/home") return this.home(req, homeRoom(q("name") ?? "")!, ts, now);
     if (url.pathname === "/v1/guest") return this.guest(req, now);
     if (!freshTs(ts, now)) return new Response("stale", { status: 401 });
 
@@ -120,6 +129,72 @@ export class Room extends DurableObject<Env> {
 
   private turn(): Promise<Response> {
     return turnCredentials(this.env);
+  }
+
+  // An account server inside somebody's app (crates/secpar-home). The first to take a name keeps
+  // it, with a key only that server has. What passes through is TLS that ends at that server.
+  private async home(req: Request, room: string, ts: string | null, now: number): Promise<Response> {
+    const q = new URL(req.url).searchParams;
+    if (!freshTs(ts, now)) return new Response("stale", { status: 401 });
+    let key = await this.key();
+    const sig = q.get("sig") ?? "";
+    if (req.method === "DELETE") {
+      if (!key) return new Response(null, { status: 204 });
+      if (!sameHex(sig, await hostSig(key, `${room}:release`, ts!))) return new Response("bad sig", { status: 401 });
+      for (const ws of this.ctx.getWebSockets()) ws.close(4410, "released");
+      await this.ctx.storage.deleteAll();
+      return new Response(null, { status: 204 });
+    }
+    const fresh = !key;
+    if (!key) {
+      const register = b64urlDecode(q.get("register") ?? "");
+      if (!register || register.length !== 32) return new Response("unknown name", { status: 404 });
+      key = register;
+    }
+    if (!sameHex(sig, await hostSig(key, room, ts!))) return new Response("taken", { status: 409 });
+    // What its people's streams go through when no direct path works.
+    if (!fresh && q.get("turn") === "1") return this.turn();
+    if (req.headers.get("Upgrade") !== "websocket") return new Response("websocket only", { status: 426 });
+    if (fresh) {
+      const ip = req.headers.get("cf-connecting-ip") ?? "local";
+      const ok = await this.env.ROOM.get(this.env.ROOM.idFromName(`claims:${ip}`)).fetch("https://room/claims");
+      if (!ok.ok) return new Response("too many names", { status: 429 });
+      await this.ctx.storage.put("relayKey", q.get("register")!);
+    }
+    for (const ws of this.ctx.getWebSockets()) ws.close(4409, "replaced");
+    const [client, server] = Object.values(new WebSocketPair());
+    this.ctx.acceptWebSocket(server, ["host"]);
+    server.serializeAttachment({ role: "host" } satisfies Attach);
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  /** New names from one address: five a day. */
+  private async claims(now: number): Promise<Response> {
+    const next = claimed((await this.ctx.storage.get<number[]>("at")) ?? [], now);
+    if (!next) return new Response(null, { status: 429 });
+    await this.ctx.storage.put("at", next);
+    return new Response(null, { status: 204 });
+  }
+
+  // One connection to that server. The server itself checks who it is.
+  private async join(req: Request): Promise<Response> {
+    if (req.headers.get("Upgrade") !== "websocket") return new Response("websocket only", { status: 426 });
+    if (!(await this.key())) return new Response("unknown name", { status: 404 });
+    const ip = req.headers.get("cf-connecting-ip") ?? "local";
+    if (this.phones().length >= MAX_JOINED || this.ctx.getWebSockets(`ip:${ip}`).length >= MAX_JOINED_FROM_ONE) return new Response("busy", { status: 429 });
+    const [client, server] = Object.values(new WebSocketPair());
+    const host = this.host();
+    if (!host) {
+      server.accept();
+      server.close(4404, "offline");
+      return new Response(null, { status: 101, webSocket: client });
+    }
+    const cid = ((await this.ctx.storage.get<number>("nextCid")) ?? 0) + 1;
+    await this.ctx.storage.put("nextCid", cid);
+    this.ctx.acceptWebSocket(server, ["phone", `c${cid}`, `ip:${ip}`]);
+    server.serializeAttachment({ role: "phone", cid, dev: "" } satisfies Attach);
+    host.send(JSON.stringify({ c: cid, o: "open", ip }));
+    return new Response(null, { status: 101, webSocket: client });
   }
 
   // A friend's socket. No ticket: the host checks the signed grant in the first frame.

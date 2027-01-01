@@ -4,6 +4,29 @@
 /// Secpar's own account server.
 pub const DEFAULT_ORIGIN: &str = "https://accounts.secpar.win";
 
+/// An account server inside somebody's app goes by a name of its own. It has no address: the apps
+/// find it through Secpar's meeting point and where it was before (crates/secpar-home).
+pub const HOME: &str = ".home.secpar.win";
+
+/// 3 to 30 letters, digits and single dashes. Same rules as cloud/rendezvous/src/home.ts.
+pub fn home_name_ok(name: &str) -> bool {
+    (3..=30).contains(&name.len())
+        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !name.starts_with('-') && !name.ends_with('-') && !name.contains("--")
+        && !["secpar", "admin", "account", "accounts", "support", "help", "official", "relay", "www", "api", "localhost"].contains(&name)
+}
+pub fn home_origin(name: &str) -> String {
+    format!("https://{name}{HOME}")
+}
+/// The name of the account server inside an app that `origin` stands for.
+pub fn home_name(origin: &str) -> Option<&str> {
+    origin.strip_prefix("https://")?.strip_suffix(HOME).filter(|n| home_name_ok(n))
+}
+/// How people know this server: the name of one inside an app, otherwise its address.
+pub fn shown(origin: &str) -> &str {
+    home_name(origin).unwrap_or_else(|| origin.strip_prefix("https://").unwrap_or(origin))
+}
+
 /// An account server an app or host may use: Secpar's own, or a self-hosted one. `https://host[:port]`
 /// with nothing after it, or plain `http://` only for an address that can't leave the local network
 /// (loopback, private and Tailscale-style ranges, `.local`, `.lan`, `.home.arpa`).
@@ -51,11 +74,15 @@ fn local_host(host: &str) -> bool {
 }
 
 /// The account server to use from what the person typed: trimmed, without a trailing slash, with
-/// `https://` added when no scheme was typed. Empty or Secpar's own means None (the default).
+/// `https://` added when no scheme was typed. One word is the name of a server inside an app. Empty or Secpar's own means None (the default).
 pub fn normalize(typed: &str) -> Result<Option<String>, &'static str> {
     let t = typed.trim().trim_end_matches('/');
     if t.is_empty() {
         return Ok(None);
+    }
+    let word = t.to_ascii_lowercase();
+    if home_name_ok(&word) {
+        return Ok(Some(home_origin(&word)));
     }
     let full = if t.contains("://") { t.to_string() } else { format!("https://{t}") };
     let lower = match full.split_once("://") { Some((scheme, rest)) => format!("{}://{}", scheme.to_ascii_lowercase(), rest.to_ascii_lowercase()), None => full };
@@ -83,6 +110,12 @@ mod origin_tests {
     #[test]
     fn typed_addresses_become_origins() {
         assert_eq!(normalize("  "), Ok(None));
+        assert_eq!(normalize(" Riverside "), Ok(Some("https://riverside.home.secpar.win".into())));
+        assert_eq!(super::home_name("https://riverside.home.secpar.win"), Some("riverside"));
+        assert_eq!(super::shown("https://riverside.home.secpar.win"), "riverside");
+        for not in ["https://a.b.home.secpar.win", "http://riverside.home.secpar.win", "https://home.secpar.win", "https://secpar.home.secpar.win"] {
+            assert_eq!(super::home_name(not), None, "{not}");
+        }
         assert_eq!(normalize("accounts.secpar.win"), Ok(None));
         assert_eq!(normalize("Secpar.Example.com/"), Ok(Some("https://secpar.example.com".into())));
         assert_eq!(normalize("http://192.168.1.20:8787"), Ok(Some("http://192.168.1.20:8787".into())));

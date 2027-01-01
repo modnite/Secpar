@@ -216,6 +216,8 @@ pub(crate) struct Ctx {
     pub handlers: Arc<dyn Handlers>,
     /// TLS with this host's certificate, for sealed connections through the relay.
     pub tls: Option<tokio_rustls::TlsAcceptor>,
+    /// The owner's own account server, when this host can run one.
+    pub home: std::sync::OnceLock<crate::home::Home>,
     pub idle: Duration,
     pub sessions: Mutex<HashMap<u64, (DeviceId, mpsc::UnboundedSender<Out>)>>,
     /// Sessions the device actually uses. Another computer of the owner keeps a session open
@@ -362,6 +364,18 @@ impl AgentHandle {
 
     /// Takes connections from outside on `bind` as well. They never count as coming from this
     /// computer's own network, whatever address the router shows.
+    pub fn set_home(&self, home: crate::home::Home) {
+        let mut ways = self.ctx.intro.ways.subscribe();
+        let to = home.clone();
+        if self.ctx.home.set(home).is_err() { return; }
+        tokio::spawn(async move {
+            loop {
+                let now = ways.borrow_and_update().clone();
+                to.set_ways(now);
+                if ways.changed().await.is_err() { return; }
+            }
+        });
+    }
     pub async fn listen_outside(&self, bind: SocketAddr) -> std::io::Result<Outside> {
         let listener = if bind.is_ipv6() {
             let socket = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::STREAM, None)?;
@@ -469,6 +483,7 @@ impl Agent {
         let listener = tokio::net::TcpListener::bind(bind).await?;
         let addr = listener.local_addr()?;
         let ctx = Arc::new(Ctx {
+            home: Default::default(),
             store,
             relay_url,
             handlers,

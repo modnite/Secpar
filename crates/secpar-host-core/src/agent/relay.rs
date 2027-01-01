@@ -418,6 +418,7 @@ mod tests {
         let agent = AgentHandle {
             addr: "127.0.0.1:0".parse().unwrap(),
             ctx: Arc::new(Ctx {
+                home: Default::default(),
                 store: Arc::new(Mutex::new(Store { revoked: false })),
                 relay_url: None,
                 tls: None,
