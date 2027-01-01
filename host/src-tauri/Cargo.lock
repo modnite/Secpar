@@ -3682,6 +3682,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "secpar-home"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "futures-util",
+ "log",
+ "ring",
+ "secpar-network",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite",
+ "webpki-roots 0.26.11",
+]
+
+[[package]]
 name = "secpar-host"
 version = "4.4.4"
 dependencies = [
@@ -3697,6 +3714,7 @@ dependencies = [
  "reqwest",
  "ring",
  "rustls-platform-verifier",
+ "secpar-home",
  "secpar-host-core",
  "secpar-network",
  "secpar-stream",
@@ -3720,11 +3738,18 @@ name = "secpar-host-core"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
+ "flate2",
  "futures-util",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "libc",
+ "rcgen",
  "reqwest",
  "ring",
  "rustls-platform-verifier",
  "secpar-cam264",
+ "secpar-home",
  "secpar-network",
  "secpar-stream",
  "serde",
@@ -4729,6 +4754,7 @@ dependencies = [
  "libc",
  "mio",
  "pin-project-lite",
+ "signal-hook-registry",
  "socket2",
  "tokio-macros",
  "windows-sys 0.61.2",
