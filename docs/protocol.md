@@ -13,6 +13,7 @@ The contract between the Android app (`app/`) and PC Remote Host (`host/`). Both
 
 - WebSocket over TLS: `wss://<host>:47999/v1`.
 - The host uses a self-signed certificate generated on first run (ECDSA P-256, 10 years). The phone pins its SHA-256 fingerprint (lowercase hex of the DER) from the owner pairing link and rejects any other certificate. There is no CA validation and no plaintext fallback.
+- Connections from outside arrive on TCP 48997 (`docs/remote-protocol.md`, "Ways"). Passed-along connections are sealed to the same certificate ("Sealed connections").
 - **Text frames:** one JSON object each, with a mandatory string field `t` (the type). Unknown types are ignored. Unknown fields are ignored.
 - **Binary frames:** byte 0 is the kind: `1` = file chunk, `2` = thumbnail.
 - **Keepalive:** the client sends `{"t":"ping"}` every 10 s, and the host answers `{"t":"pong"}`. Either side closes the connection after 30 s of silence.
