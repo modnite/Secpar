@@ -268,6 +268,14 @@ impl Backend {
         // host's capabilities, so without this the first device to connect waits for it.
         tokio::task::spawn_blocking(|| { let _ = thumb::available(); });
         let handle=Agent::start(&host.identity,host.store.clone(),host.clone(),std::net::SocketAddr::from(([0, 0, 0, 0], host_port())),Duration::from_secs(60),crate::rendezvous::url().map(str::to_owned)).await.map_err(|_|"Could not start Secpar hosting on its port. Check whether another Secpar instance is open.")?;
+        handle.wait_at_saved(host.directory.join("introductions.json"));
+        {
+            let (s, pc) = (host.store.clone(), host.store.lock().unwrap().id().to_string());
+            tokio::spawn(secpar_host_core::outside::run(handle.clone(), pc, move || s.lock().unwrap().config().direct_connections, |line| eprintln!("{line}")));
+        }
+        if let Ok(account) = &host.account {
+            account.keep_friends(host.directory.join("friends.json"));
+        }
         // Devices on the same network find this computer without an account.
         let id = host.store.lock().unwrap().id().to_string();
         match secpar_network::lan::advertise(&id, &host.name, &host.identity.fingerprint(), host_port()) {

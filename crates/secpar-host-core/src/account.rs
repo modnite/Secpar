@@ -138,6 +138,11 @@ pub struct Account {
     /// The owner's friends as the service last told them, for while it can't be reached.
     friends: std::sync::Mutex<SeenFriends>,
 }
+pub enum Friends {
+    Now(crate::guest_policy::Roster),
+    Last(crate::guest_policy::Roster),
+    Unknown,
+}
 /// How long the last known list of friends counts while the service can't be reached.
 const FRIENDS_COUNT_FOR: u64 = 7 * 24 * 3600;
 #[derive(Default)]
@@ -431,11 +436,23 @@ impl Account {
     }
     /// Friends of the owner and what each may do. Read fresh on every admission.
     pub async fn roster(&self) -> Result<crate::guest_policy::Roster, String> {
-        let registration = self.inner.lock().await.registration.clone().ok_or("Host is not linked")?;
-        let rows = self.request(&registration, Method::GET, "/v1/host/friends").await.map_err(|(_, note)| note)?;
-        let roster = crate::guest_policy::Roster::parse(&rows)?;
+        self.ask_roster().await.map_err(|(_, note)| note)
+    }
+    async fn ask_roster(&self) -> Result<crate::guest_policy::Roster, (StatusCode, String)> {
+        let registration = self.inner.lock().await.registration.clone().ok_or((StatusCode::UNAUTHORIZED, "Host is not linked".to_string()))?;
+        let rows = self.request(&registration, Method::GET, "/v1/host/friends").await?;
+        let roster = crate::guest_policy::Roster::parse(&rows).map_err(|e| (StatusCode::OK, e.to_string()))?;
         self.saw_friends(FriendList { computer: registration.computer, at: seconds(), rows });
         Ok(roster)
+    }
+    /// The friends now, or as last seen while the service is down. A service that answers no is
+    /// not down.
+    pub async fn friends_or_last(&self) -> Friends {
+        match self.ask_roster().await {
+            Ok(roster) => Friends::Now(roster),
+            Err((status, _)) if status.is_server_error() => self.last_friends().await.map_or(Friends::Unknown, Friends::Last),
+            Err(_) => Friends::Unknown,
+        }
     }
     /// Keeps the list of friends in `file` too, so it outlives a restart of this computer.
     pub fn keep_friends(&self, file: std::path::PathBuf) {
@@ -456,6 +473,10 @@ impl Account {
         if !fresh {
             seen.list = Some(list);
         }
+    }
+    #[cfg(test)]
+    pub(crate) fn a_week_passes(&self) {
+        self.friends.lock().unwrap().list.as_mut().unwrap().at -= FRIENDS_COUNT_FOR;
     }
     /// The friends as last seen, unless that was too long ago or under another link.
     pub async fn last_friends(&self) -> Option<crate::guest_policy::Roster> {

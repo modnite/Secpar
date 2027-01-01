@@ -147,7 +147,7 @@ async fn after_the_first_meeting_no_meeting_point_is_needed() {
     let all = ["seal", "intro"];
     let (a, b) = (host(5, &all).await, host(6, &all).await);
     let outside = a.agent.listen_outside("127.0.0.1:0".parse().unwrap()).await.unwrap();
-    a.agent.set_ways(vec![outside.to_string()]);
+    a.agent.set_ways(vec![outside.addr.to_string()]);
     // At home once: this device meets both, twice, because each has to hear of the other.
     for h in [&a, &b, &a, &b] {
         let mut c = Connected::reconnect(computer(h, h.agent.addr, None), "Laptop").await.unwrap();
@@ -180,12 +180,12 @@ async fn after_the_first_meeting_no_meeting_point_is_needed() {
 async fn a_room_opens_only_with_its_key_and_only_for_sealed_connections() {
     let a = host(7, &["seal", "intro"]).await;
     let outside = a.agent.listen_outside("127.0.0.1:0".parse().unwrap()).await.unwrap();
-    let wrong = Relay { url: format!("wss://{outside}"), dev: "dev1".into(), ticket: base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, [1; 32]) };
+    let wrong = Relay { url: format!("wss://{}", outside.addr), dev: "dev1".into(), ticket: base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, [1; 32]) };
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
     let url = wrong.signed_url("pc9", now, "phone").unwrap();
     assert!(open_with(&url, Some(a.pin), LIMIT, LIMIT, None).await.is_err());
     // Trust without an account is for the same network. From outside nobody can ask for it.
-    let mut s = open_with(&format!("wss://{outside}/v1"), Some(a.pin), LIMIT, LIMIT, None).await.unwrap();
+    let mut s = open_with(&format!("wss://{}/v1", outside.addr), Some(a.pin), LIMIT, LIMIT, None).await.unwrap();
     send(&mut s, json!({"t":"nearby","device":"Stranger"})).await.unwrap();
     assert_eq!(next(&mut s).await.unwrap()["code"], "not_nearby");
 }

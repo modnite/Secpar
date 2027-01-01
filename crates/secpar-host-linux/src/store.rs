@@ -130,6 +130,9 @@ pub struct Config {
     /// Friends may connect (they still need approval unless set to connect at any time).
     pub friends: bool,
     pub anywhere: bool,
+    /// Devices may connect straight to this computer from outside its network, and it introduces
+    /// them to each other (secpar_host_core::outside).
+    pub direct_connections: bool,
     pub files_dir: String,
     /// Other devices and friends see a still of this screen. Off keeps the screen private.
     pub previews: bool,
@@ -161,6 +164,7 @@ impl Default for Config {
             allow_clip: true,
             friends: true,
             anywhere: false,
+            direct_connections: true,
             files_dir: String::new(),
             previews: true,
             cursor_in_video: false,

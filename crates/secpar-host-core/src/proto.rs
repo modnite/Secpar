@@ -24,8 +24,9 @@ pub enum ClientMsg {
     /// `device`: the name of the device the friend connects from (4.3.2 apps; older send none).
     /// `keep`: the app can come back to a stream whose control connection dropped. `back`: it comes
     /// back now, with the word its `welcome` gave it (the grant was used up by then).
+    /// `pass`: instead of a grant, what `ways` gave it before, for while the account service is down.
     /// `seal`: not a friend yet, but the first bytes of a sealed connection (`secpar_network::seal`).
-    Guest { grant: String, #[serde(default)] device: String, #[serde(default)] keep: bool, #[serde(default)] back: String, #[serde(default, skip_serializing_if = "String::is_empty")] seal: String },
+    Guest { grant: String, #[serde(default)] device: String, #[serde(default)] keep: bool, #[serde(default)] back: String, #[serde(default, skip_serializing_if = "String::is_empty")] seal: String, #[serde(default, skip_serializing_if = "String::is_empty")] pass: String },
     /// A device on the same network, with no account, asks to be trusted. The first one in the
     /// minutes after the host is set up is; after that the host or a trusted device says yes.
     #[serde(rename = "nearby")]
@@ -336,9 +337,10 @@ pub enum ServerMsg {
     },
     #[serde(rename = "pong")]
     Pong,
-    /// Where this computer can be reached without help, `ip:port`, best first.
+    /// Where this computer can be reached without help, `ip:port`, best first. `pass`: to a friend,
+    /// for coming back while the account service is down.
     #[serde(rename = "ways")]
-    Ways { at: Vec<String> },
+    Ways { at: Vec<String>, #[serde(skip_serializing_if = "Option::is_none")] pass: Option<String> },
     /// The room where this computer introduces the asking device to `pc`: who the device is here,
     /// and the room's key.
     #[serde(rename = "intro.room")]

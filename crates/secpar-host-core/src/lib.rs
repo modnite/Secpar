@@ -17,6 +17,7 @@ pub mod cam;
 pub mod care;
 pub mod community_relay;
 pub mod mic;
+pub mod outside;
 pub mod pad;
 pub mod pairing_codes;
 pub mod parking;

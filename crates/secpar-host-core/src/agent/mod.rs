@@ -362,12 +362,24 @@ impl AgentHandle {
 
     /// Takes connections from outside on `bind` as well. They never count as coming from this
     /// computer's own network, whatever address the router shows.
-    pub async fn listen_outside(&self, bind: SocketAddr) -> std::io::Result<SocketAddr> {
-        let listener = tokio::net::TcpListener::bind(bind).await?;
+    pub async fn listen_outside(&self, bind: SocketAddr) -> std::io::Result<Outside> {
+        let listener = if bind.is_ipv6() {
+            let socket = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::STREAM, None)?;
+            // Windows keeps IPv4 out unless told otherwise.
+            socket.set_only_v6(false)?;
+            #[cfg(unix)]
+            socket.set_reuse_address(true)?;
+            socket.set_nonblocking(true)?;
+            socket.bind(&bind.into())?;
+            socket.listen(64)?;
+            tokio::net::TcpListener::from_std(socket.into())?
+        } else {
+            tokio::net::TcpListener::bind(bind).await?
+        };
         let addr = listener.local_addr()?;
         let Some(acceptor) = self.ctx.tls.clone() else { return Err(std::io::Error::other("no certificate")) };
-        tokio::spawn(accept(listener, acceptor, self.ctx.clone(), true));
-        Ok(addr)
+        let task = tokio::spawn(accept(listener, acceptor, self.ctx.clone(), true)).abort_handle();
+        Ok(Outside { addr, task })
     }
 
     pub fn events(&self) -> broadcast::Receiver<Event> {
@@ -473,6 +485,17 @@ impl Agent {
         });
         tokio::spawn(accept(listener, acceptor, ctx.clone(), false));
         Ok(AgentHandle { addr, ctx })
+    }
+}
+
+/// The listener for connections from outside. Dropping it stops taking new ones.
+pub struct Outside {
+    pub addr: SocketAddr,
+    task: tokio::task::AbortHandle,
+}
+impl Drop for Outside {
+    fn drop(&mut self) {
+        self.task.abort();
     }
 }
 

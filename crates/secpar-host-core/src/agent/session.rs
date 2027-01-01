@@ -293,7 +293,7 @@ async fn serve_first(first: Option<ClientMsg>, mut inc: impl Rx, mut ws: impl Tx
                 Err(code) => return fail(&mut ws, code, "this device is not paired").await,
             }
         }
-        Some(ClientMsg::Guest { grant, device, keep, back, .. }) => match admit_or_return(&ctx, &grant, &back, &device).await {
+        Some(ClientMsg::Guest { grant, device, keep, back, pass, .. }) => match admit_or_return(&ctx, &mut ws, &grant, &back, &pass, &device).await {
             Ok((adm, pass, link)) => {
                 if link.is_some() {
                     guest::log(&ctx, &pass.guest, "connection is back");
@@ -407,7 +407,8 @@ async fn serve_first(first: Option<ClientMsg>, mut inc: impl Rx, mut ws: impl Tx
                         Ok(ClientMsg::WaysSub) if introduces => {
                             tells_ways = true;
                             ways.mark_unchanged();
-                            Some(ServerMsg::Ways { at: intro::ways_for(&ways.borrow(), gate.is_some()) })
+                            let pass = guest.as_ref().map(|(_, pass)| guest::pass_for(&ctx, pass));
+                            Some(ServerMsg::Ways { at: intro::ways_for(&ways.borrow(), gate.is_some()), pass })
                         }
                         Ok(ClientMsg::IntroRoom { pc }) if introduces => ctx.room_for(&pc, &known_as),
                         Ok(ClientMsg::IntroWait { pc, at, fp, dev, key }) if introduces => {
@@ -432,7 +433,7 @@ async fn serve_first(first: Option<ClientMsg>, mut inc: impl Rx, mut ws: impl Tx
             },
             _ = ways.changed(), if tells_ways => {
                 let at = intro::ways_for(&ways.borrow_and_update(), gate.is_some());
-                if !send(&mut ws, &ServerMsg::Ways { at }).await { break "write failed" }
+                if !send(&mut ws, &ServerMsg::Ways { at, pass: None }).await { break "write failed" }
             }
             Some(b) = bin_rx.recv() => match b {
                 Bin::Frame(b) => {
@@ -483,9 +484,9 @@ async fn serve_first(first: Option<ClientMsg>, mut inc: impl Rx, mut ws: impl Tx
 type Admitted = (Arc<guest::GuestAdmission>, guest::Pass, Option<Link>);
 
 /// A friend with a new grant, or one coming back to a stream that was kept.
-async fn admit_or_return(ctx: &Arc<Ctx>, grant: &str, back: &str, device: &str) -> Result<Admitted, (&'static str, String)> {
+async fn admit_or_return(ctx: &Arc<Ctx>, ws: &mut impl Tx, grant: &str, back: &str, pass: &str, device: &str) -> Result<Admitted, (&'static str, String)> {
     if back.is_empty() {
-        return admit_guest(ctx, grant, device).await.map(|(adm, pass)| (adm, pass, None));
+        return admit_guest(ctx, ws, grant, pass, device).await.map(|(adm, pass)| (adm, pass, None));
     }
     match guest::returning(ctx, back).await {
         Some(k) => Ok((k.admission, k.pass, Some(k.link))),
@@ -495,7 +496,7 @@ async fn admit_or_return(ctx: &Arc<Ctx>, grant: &str, back: &str, device: &str) 
 
 /// Every online and local check for a friend, then consumes the grant. Order matters: the grant
 /// is spent only after the busy and lock checks, so a refused attempt can be retried.
-async fn admit_guest(ctx: &Arc<Ctx>, grant: &str, device: &str) -> Result<(Arc<guest::GuestAdmission>, guest::Pass), (&'static str, String)> {
+async fn admit_guest(ctx: &Arc<Ctx>, ws: &mut impl Tx, grant: &str, pass: &str, device: &str) -> Result<(Arc<guest::GuestAdmission>, guest::Pass), (&'static str, String)> {
     let refuse = |code, msg: &str| Err((code, msg.to_string()));
     let Some(adm) = ctx.handlers.guests() else {
         return refuse("guest_refused", "This PC does not accept friends yet.");
@@ -503,8 +504,9 @@ async fn admit_guest(ctx: &Arc<Ctx>, grant: &str, device: &str) -> Result<(Arc<g
     if let Some(why) = ctx.handlers.guest_refusal() {
         return refuse("guest_refused", why);
     }
-    let pass = match adm.check(grant).await {
-        Ok(pass) => pass,
+    let checked = if grant.is_empty() && !pass.is_empty() { adm.check_pass(ctx, pass).await } else { adm.check(grant).await.map(|p| (p, false)) };
+    let (pass, ask) = match checked {
+        Ok(checked) => checked,
         Err(e) => return refuse("guest_refused", &e),
     };
     pass.gate.set_device(device);
@@ -546,6 +548,16 @@ async fn admit_guest(ctx: &Arc<Ctx>, grant: &str, device: &str) -> Result<(Arc<g
         }
         if ctx.guest.has(&pass.guest) || ctx.guest.count() >= guest::MAX_FRIENDS {
             return refuse("busy", "Three friends are already connected.");
+        }
+    }
+    if ask {
+        // Nobody else can ask the owner now, so this computer does.
+        let who = if pass.handle.is_empty() { "A friend".to_string() } else { format!("@{}", pass.handle) };
+        if ctx.nearby.lock().unwrap().values().any(|(name, _)| *name == who) {
+            return refuse("busy", "Already asking.");
+        }
+        if !send(ws, &ServerMsg::NearbyWaiting).await || !ctx.ask_nearby(&who).await {
+            return refuse("guest_refused", "Not allowed");
         }
     }
     if adm.consume(&pass).is_err() {
@@ -758,6 +770,60 @@ mod guest_tests {
         assert_eq!(c.next().await.unwrap()["t"], "pong");
         assert_eq!(*r.host.seen.lock().unwrap(), vec!["key"]);
         assert!(r.ctx.guest.any());
+    }
+
+    async fn down(r: &Rig) {
+        r.server.reset().await;
+        Mock::given(wiremock::matchers::any()).respond_with(ResponseTemplate::new(503)).mount(&r.server).await;
+    }
+    /// Connects with a grant and returns the pass the friend's app keeps.
+    async fn passed(r: &Rig) -> String {
+        let mut c = connect(&r.ctx);
+        c.say(serde_json::json!({"t":"guest","grant":token()})).await;
+        assert_eq!(c.next().await.unwrap()["t"], "welcome");
+        c.say(serde_json::json!({"t":"ways.sub"})).await;
+        loop {
+            let m = c.next().await.unwrap();
+            if m["t"] == "ways" { break m["pass"].as_str().unwrap().to_string(); }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_friend_stays_and_comes_back_while_the_accounts_are_down() {
+        let r = rig("full", "always", true).await;
+        let pass = passed(&r).await;
+        // The pass is no way around a service that answers.
+        let mut c = connect(&r.ctx);
+        c.say(serde_json::json!({"t":"guest","grant":"","pass":pass})).await;
+        assert_eq!(c.next().await.unwrap()["t"], "error");
+        down(&r).await;
+        let mut c = connect(&r.ctx);
+        c.say(serde_json::json!({"t":"guest","grant":"","pass":pass})).await;
+        let welcome = c.next().await.unwrap();
+        assert_eq!(welcome["t"], "welcome", "{welcome}");
+        // Many rechecks later it is still there, with what the owner allowed.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        c.say(serde_json::json!({"t":"ping"})).await;
+        assert_eq!(c.next().await.unwrap()["t"], "pong");
+        let mut forged = connect(&r.ctx);
+        forged.say(serde_json::json!({"t":"guest","grant":"","pass":pass.replace("view", "view,files")})).await;
+        assert_eq!(forged.next().await.unwrap()["t"], "error");
+    }
+
+    #[tokio::test]
+    async fn the_owner_is_asked_about_a_friend_who_needs_a_yes_while_the_accounts_are_down() {
+        let r = rig("full", "ask", true).await;
+        let pass = passed(&r).await;
+        down(&r).await;
+        let mut events = r.ctx.events.subscribe();
+        let mut c = connect(&r.ctx);
+        c.say(serde_json::json!({"t":"guest","grant":"","pass":pass})).await;
+        assert_eq!(c.next().await.unwrap()["t"], "nearby.waiting");
+        let id = loop {
+            if let Event::NearbyAsk { id, device } = events.recv().await.unwrap() { assert_eq!(device, "@friend0"); break id; }
+        };
+        r.ctx.answer_nearby(&id, true);
+        assert_eq!(c.next().await.unwrap()["t"], "welcome");
     }
 
     #[tokio::test]
@@ -1193,13 +1259,15 @@ mod guest_tests {
     }
 
     #[tokio::test]
-    async fn losing_contact_with_accounts_ends_a_running_session() {
+    async fn losing_contact_with_accounts_for_a_week_ends_a_running_session() {
         let r = rig("full", "always", true).await;
         let mut c = connect(&r.ctx);
         c.say(serde_json::json!({"t":"guest","grant":token()})).await;
         c.next().await.unwrap();
         r.server.reset().await;
         Mock::given(method("GET")).and(path("/v1/host/friends")).respond_with(ResponseTemplate::new(503)).mount(&r.server).await;
+        assert!(tokio::time::timeout(Duration::from_millis(500), c.next()).await.is_err(), "the last known friends count for some days");
+        r.host.admission.a_week_passes();
         assert_eq!(c.next().await.unwrap()["msg"], "Lost contact with Secpar accounts.");
     }
 

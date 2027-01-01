@@ -1,10 +1,11 @@
 //! Friend sessions: admission, the permission filter and the lease watcher.
 //! A friend is never an owner device. This module never touches the pairing store.
 use super::{Ctx, Event, Session};
-use crate::account::Account;
+use crate::account::{Account, Friends};
 use crate::guest_grant::{verify_from, ReplayGuard, VerifiedGrant};
-use crate::guest_policy::{admit, Gate};
+use crate::guest_policy::{admit, Gate, Lease};
 use crate::proto::{ClientMsg, ServerMsg};
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -39,10 +40,54 @@ pub struct Pass {
     pub guest: String,
     pub handle: String,
     pub gate: Gate,
-    grant: VerifiedGrant,
+    permissions: BTreeSet<String>,
+    /// None: let in by a pass, while the account service can't be reached.
+    grant: Option<VerifiedGrant>,
+}
+
+/// How long a friend's pass counts. Every connection brings a new one.
+const PASS_FOR: u64 = 30 * 24 * 3600;
+/// Says that this account was let in with these permissions, in words only this computer can write.
+fn write_pass(key: &[u8; 32], guest: &str, permissions: &BTreeSet<String>, now: u64) -> String {
+    let said = format!("{guest}.{now}.{}", permissions.iter().map(String::as_str).collect::<Vec<_>>().join(","));
+    let tag = ring::hmac::sign(&ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key), format!("pass:{said}").as_bytes());
+    format!("{said}.{}", crate::rendezvous::b64url(tag.as_ref()))
+}
+fn read_pass(key: &[u8; 32], pass: &str, now: u64) -> Option<(String, BTreeSet<String>)> {
+    let (said, tag) = pass.rsplit_once('.').filter(|_| pass.len() <= 1024)?;
+    let tag = base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, tag).ok()?;
+    ring::hmac::verify(&ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key), format!("pass:{said}").as_bytes(), &tag).ok()?;
+    let mut parts = said.splitn(3, '.');
+    let (guest, at, permissions) = (parts.next()?, parts.next()?.parse::<u64>().ok()?, parts.next()?);
+    (at <= now + 600 && at + PASS_FOR > now).then(|| (guest.into(), permissions.split(',').filter(|p| !p.is_empty()).map(String::from).collect()))
+}
+fn pass_key(ctx: &Ctx) -> [u8; 32] {
+    ctx.store.lock().unwrap().ticket("friend-pass")
+}
+/// What a connected friend may come back with.
+pub(crate) fn pass_for(ctx: &Ctx, pass: &Pass) -> String {
+    write_pass(&pass_key(ctx), &pass.guest, &pass.permissions, now())
 }
 
 impl GuestAdmission {
+    /// A friend without a grant, because the account service is down. What this computer last heard
+    /// of its friends decides. The flag: the owner has to say yes first.
+    pub(crate) async fn check_pass(&self, ctx: &Ctx, pass: &str) -> Result<(Pass, bool), String> {
+        let gone = || "Your access was changed or removed.".to_string();
+        let (guest, permissions) = read_pass(&pass_key(ctx), pass, now()).ok_or_else(gone)?;
+        let friends = match self.account.friends_or_last().await {
+            Friends::Last(friends) => friends,
+            // It is not down. Then only a fresh grant shows that the friend's device is still theirs.
+            Friends::Now(_) => return Err("Try again.".into()),
+            Friends::Unknown => return Err("Could not reach Secpar accounts".into()),
+        };
+        let lease = Lease { guest: guest.clone(), approved: permissions.clone(), active: true };
+        let admission = admit(&friends, &lease, &permissions, &guest).map_err(|d| d.message().to_string())?;
+        let handle = friends.handle(&guest).unwrap_or_default().to_string();
+        let ask = matches!(admission, crate::guest_policy::Admission::AskOwner(_));
+        Ok((Pass { request: String::new(), guest, handle, gate: admission.gate().clone(), permissions, grant: None }, ask))
+    }
+
     pub fn new(account: Arc<Account>) -> Arc<Self> {
         Arc::new(Self { account, replay: ReplayGuard::default(), poll: LOCK_POLL, recheck: RECHECK })
     }
@@ -66,8 +111,14 @@ impl GuestAdmission {
             guest: grant.guest().into(),
             handle,
             gate: admission.gate().clone(),
-            grant,
+            permissions: grant.permissions().clone(),
+            grant: Some(grant),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn a_week_passes(&self) {
+        self.account.a_week_passes();
     }
 
     /// Whether this account is a friend, as far as this computer last heard.
@@ -77,7 +128,7 @@ impl GuestAdmission {
 
     /// One token admits one session. Call after the busy checks, right before registering.
     pub fn consume(&self, pass: &Pass) -> Result<(), &'static str> {
-        self.replay.claim(&pass.grant, now())
+        pass.grant.as_ref().map_or(Ok(()), |grant| self.replay.claim(grant, now()))
     }
 
     /// The host owner's username, for telling a friend who changed what they may do.
@@ -87,10 +138,17 @@ impl GuestAdmission {
 
     /// Reads the lease and friend list again.
     pub async fn recheck(&self, pass: &Pass) -> Recheck {
-        let Ok((roster, lease)) = tokio::try_join!(self.account.roster(), self.account.lease(&pass.request)) else {
-            return Recheck::Unreachable;
+        let friendly = || Lease { guest: pass.guest.clone(), approved: pass.permissions.clone(), active: true };
+        let lease = async {
+            if pass.grant.is_none() { Ok(friendly()) } else { self.account.lease(&pass.request).await }
         };
-        match admit(&roster, &lease, pass.grant.permissions(), &pass.guest) {
+        let (roster, lease) = match tokio::join!(self.account.friends_or_last(), lease) {
+            (Friends::Now(roster), Ok(lease)) => (roster, lease),
+            // The account service is down. The friends it told of last still count for some days.
+            (Friends::Last(roster), _) => (roster, friendly()),
+            _ => return Recheck::Unreachable,
+        };
+        match admit(&roster, &lease, &pass.permissions, &pass.guest) {
             Ok(_) => {
                 // Keyboard and mouse follow the owner's Friends tab live, both ways.
                 if let Some(policy) = roster.policy(&pass.guest) {
@@ -271,6 +329,7 @@ impl Link {
             guest: pass.guest.clone(),
             handle: pass.handle.clone(),
             gate: pass.gate.clone(),
+            permissions: pass.permissions.clone(),
             grant: pass.grant.clone(),
         }));
         Self { ctx, guest: pass.guest.clone(), gate, watcher }

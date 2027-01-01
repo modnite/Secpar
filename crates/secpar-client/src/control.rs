@@ -405,8 +405,10 @@ pub(crate) async fn seal_over(outer: Socket, pin: [u8; 32], limit: Duration) -> 
         let mut shaking = std::pin::pin!(connector.connect(name, tls));
         let mut answer = std::pin::pin!(answer);
         let early = tokio::select! {
-            tls = &mut shaking => Some(tls),
+            // The answer first: a host that says no also ends the handshake, in the same moment.
+            biased;
             a = &mut answer => match a { Ok(Some(why)) => return Err(why), _ => None },
+            tls = &mut shaking => Some(tls),
         };
         let tls = match early { Some(tls) => tls, None => shaking.await };
         tls.map_err(|e| Unsealed::Failed(if e.to_string().contains(seal::CHANGED) { seal::CHANGED } else { "Could not establish a secure connection" }.into()))
