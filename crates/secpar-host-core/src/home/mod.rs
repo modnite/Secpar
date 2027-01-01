@@ -2,6 +2,7 @@
 //! cloud/accounts (bundled by cloud/app-server) on workerd, which is downloaded the first time.
 //! People reach it by name: see crates/secpar-home and docs/account-server.md.
 mod backup;
+pub mod commands;
 mod door;
 mod engine;
 mod keys;
@@ -24,6 +25,7 @@ pub struct View {
     pub phase: &'static str,
     pub name: Option<String>,
     pub signups: bool,
+    pub backed_up: u64,
     pub note: String,
     /// Bytes so far and in all, while downloading.
     pub done: u64,
@@ -166,6 +168,7 @@ impl Home {
 
     pub fn view(&self) -> View {
         let mut view = self.0.view.lock().unwrap().clone();
+        view.backed_up = self.0.saved.lock().unwrap().as_ref().map_or(0, |s| s.backed_up);
         let mut codes = self.0.codes.lock().unwrap();
         codes.retain(|(at, _)| at.elapsed() < CODE);
         view.codes = codes.iter().map(|(_, c)| c.clone()).collect();
@@ -246,7 +249,9 @@ impl Home {
     pub async fn backup(&self) -> Result<Vec<u8>, String> {
         let _one = self.0.busy.lock().await;
         let saved = self.0.saved.lock().unwrap().clone().ok_or("There is nothing to back up.")?;
-        self.paused(|dir| backup::pack(dir, &saved)).await
+        let packed = self.paused(|dir| backup::pack(dir, &saved)).await?;
+        self.change(|s| s.backed_up = door::now());
+        Ok(packed)
     }
     /// Puts a backup in place of what is here, and starts. What was here is kept aside.
     pub async fn restore(&self, bytes: Vec<u8>) -> Result<View, String> {

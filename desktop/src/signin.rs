@@ -104,6 +104,14 @@ fn handle_ok(handle: &str) -> bool {
     (3..=30).contains(&handle.len()) && handle.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 impl Form {
+    /// The server runs in somebody's app, where people have a username and no email.
+    fn home(&self) -> bool {
+        self.server.as_deref().is_some_and(secpar_home::is_home)
+    }
+    /// What names the account where a code goes.
+    fn who_ok(&self) -> bool {
+        if self.home() { handle_ok(self.email.trim()) } else { email_ok(&self.email) }
+    }
     /// Back to the first screen with nothing typed, after signing in or out.
     pub fn reset(&mut self) {
         let server = self.server.take();
@@ -153,6 +161,11 @@ impl Form {
                 self.error = note;
                 None
             }
+            // Nothing to confirm there, so straight in.
+            ("register", Ok(())) if self.home() => {
+                self.email = self.handle.trim().to_string();
+                Some(Request::SignIn { email: self.email.clone(), password: self.password.clone() })
+            }
             ("register" | "resend", Ok(())) => {
                 self.step = Step::Code { reset: false };
                 self.code.clear();
@@ -163,7 +176,7 @@ impl Form {
                 self.step = Step::Code { reset: true };
                 self.code.clear();
                 self.password.clear();
-                self.info = format!("Code sent to {}", self.email.trim());
+                self.info = if self.home() { "The server's owner has your code".into() } else { format!("Code sent to {}", self.email.trim()) };
                 None
             }
             ("verify", Ok(())) => Some(Request::SignIn { email: self.email.trim().to_string(), password: self.password.clone() }),
@@ -219,8 +232,10 @@ impl Form {
         match self.step {
             Step::SignIn | Step::SignUp | Step::Forgot => {
                 // Signing in takes the username too; signing up and resetting need the email for the code.
-                let label = if self.step == Step::SignIn { "Username or email" } else { "Email" };
-                enter |= Self::field(ui, &mut self.email, label, false).lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let label = if self.home() { "Username" } else if self.step == Step::SignIn { "Username or email" } else { "Email" };
+                if !(self.home() && self.step == Step::SignUp) {
+                    enter |= Self::field(ui, &mut self.email, label, false).lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                }
                 if self.step == Step::SignUp {
                     enter |= Self::field(ui, &mut self.handle, "Username", false).lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 }
@@ -232,7 +247,7 @@ impl Form {
                 enter |= Self::field(ui, &mut self.code, "Authenticator or backup code", false).lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             }
             Step::Server => {
-                enter |= Self::field(ui, &mut self.server_text, "secpar.example.com", false).lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                enter |= Self::field(ui, &mut self.server_text, "Name or address", false).lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             }
             Step::Code { reset } => {
                 enter |= Self::field(ui, &mut self.code, "Six digit code", false).lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -249,9 +264,10 @@ impl Form {
             Step::SignUp => "Create account",
             Step::Code { reset: false } => "Confirm",
             Step::Code { reset: true } => "Save password",
+            Step::Forgot if self.home() => "Ask for a code",
             Step::Forgot => "Send code",
             Step::TwoStep => "Sign in",
-            Step::Server => "Save",
+            Step::Server => "Use",
         };
         let width = ui.available_width().min(360.);
         let pressed = ui.add_enabled_ui(!busy, |ui| ui.add_sized([width, 40.], design::primary(label).corner_radius(20))).inner.clicked() || (enter && !busy);
@@ -301,7 +317,7 @@ impl Form {
                 }
             }
             Step::Code { reset } => {
-                if email_ok(&self.email) && Self::link(ui, "Send a new code") {
+                if self.who_ok() && Self::link(ui, if self.home() { "Ask for a new code" } else { "Send a new code" }) {
                     send = Some(if reset { Request::Forgot { email: self.email.trim().to_string() } } else { Request::Resend { email: self.email.trim().to_string() } });
                 }
                 if Self::link(ui, "Back") {
@@ -312,13 +328,13 @@ impl Form {
         if self.step == Step::SignIn {
             ui.add_space(10.);
             let label = match &self.server {
-                Some(origin) => format!("Server: {}", origin.split_once("://").map_or(origin.as_str(), |(_, h)| h)),
+                Some(origin) => format!("Server: {}", secpar_network::server::shown(origin).trim_start_matches("http://")),
                 None => "Other server".into(),
             };
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 16.;
                 if ui.add(egui::Label::new(RichText::new(label).size(12.).color(design::c().muted)).sense(egui::Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                    self.server_text = self.server.as_deref().map(|o| o.strip_prefix("https://").unwrap_or(o).to_string()).unwrap_or_default();
+                    self.server_text = self.server.as_deref().map(|o| secpar_network::server::shown(o).to_string()).unwrap_or_default();
                     self.go(Step::Server);
                 }
                 // Streaming on the same network needs no account.
@@ -335,14 +351,17 @@ impl Form {
         self.error.clear();
         let email = self.email.trim().to_string();
         let code: String = self.code.chars().filter(|c| !c.is_whitespace()).collect();
+        let home = self.home();
         let bad = match self.step {
+            Step::SignIn if home && !handle_ok(&email) => Some("Enter your username."),
             Step::SignIn if !email_ok(&email) && !handle_ok(email.trim()) => Some("Enter your username or email address."),
             Step::SignIn if self.password.is_empty() => Some("Enter your password."),
-            Step::SignUp if !email_ok(&email) => Some("Enter a valid email address."),
+            Step::SignUp if !home && !email_ok(&email) => Some("Enter a valid email address."),
             Step::SignUp if !handle_ok(&self.handle) => Some("Use a username of 3 to 30 letters, numbers or underscores."),
             Step::SignUp if !password_ok(&self.password) => Some("Use a password of 8 to 256 characters."),
-            Step::Forgot if !email_ok(&email) => Some("Enter a valid email address."),
-            Step::Code { .. } if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) => Some("Enter the six digit code from the email."),
+            Step::Forgot if home && !handle_ok(&email) => Some("Enter your username."),
+            Step::Forgot if !home && !email_ok(&email) => Some("Enter a valid email address."),
+            Step::Code { .. } if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) => Some(if home { "Enter the six digit code." } else { "Enter the six digit code from the email." }),
             Step::Code { reset: true } if !password_ok(&self.password) => Some("Use a password of 8 to 256 characters."),
             Step::TwoStep if !two_step_ok(&self.code) => Some("Enter the six digit code from your authenticator app, or a backup code."),
             Step::Server if secpar_network::server::normalize(&self.server_text).is_err() => Some("Not a server address."),

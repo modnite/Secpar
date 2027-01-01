@@ -43,9 +43,11 @@ fn state<T>(f: impl FnOnce(&mut State) -> T) -> T {
 
 /// Keeps what is known about servers in `file`, and reads what it has. Call once at the start.
 pub fn keep_in(file: PathBuf) {
-    let known = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let known: BTreeMap<String, Known> = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     state(|s| {
-        s.known = known;
+        for (name, was) in known {
+            s.known.entry(name).or_insert(was);
+        }
         s.file = Some(file);
     });
 }

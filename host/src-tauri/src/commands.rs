@@ -231,6 +231,9 @@ fn to_value(v: impl Serialize) -> Result<Value, String> {
 
 /// The UI's requests over the pipe (crate::ipc), by command name.
 pub async fn dispatch(app: Arc<App>, cmd: String, args: Value) -> Result<Value, String> {
+    if let Some(answer) = secpar_host_core::home::commands::command(&app.home, &cmd, &args).await {
+        return Ok(answer);
+    }
     match cmd.as_str() {
         "get_state" => to_value(state(&app)),
         "host_account_state" => to_value(app.account.as_ref().map_err(Clone::clone)?.state().await),

@@ -163,3 +163,91 @@ const config :Workerd.Config = (services = [(name = "r", worker = (modules = [(n
     assert_eq!(moved.view().name.as_deref(), Some("riverside"));
     assert!(client.get(format!("{base}/v1/me")).send().await.is_err());
 }
+
+mod straight {
+    use super::*;
+    use crate::{agent::{Agent, BoxFut, Handlers, Outbox, Session}, IdentitySource, PairingStore};
+    struct Identity(Vec<u8>, Vec<u8>);
+    impl IdentitySource for Identity {
+        fn certificate(&self) -> &[u8] { &self.0 }
+        fn private_key(&self) -> &[u8] { &self.1 }
+    }
+
+    /// The meeting point plays no part: the app finds the server at the address it had, on the
+    /// port the computer's own devices use, and those still get the computer.
+    #[tokio::test]
+    async fn the_server_is_found_where_it_was() {
+        let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+        let dir = folder("straight");
+        Saved::new("lakeside").unwrap().store(&dir);
+        let home = open(&dir);
+        // Stands in for the account service.
+        let service = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = service.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let (mut tcp, _) = service.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut got = vec![0; 4096];
+                    let n = tokio::io::AsyncReadExt::read(&mut tcp, &mut got).await.unwrap();
+                    let said = String::from_utf8_lossy(&got[..n]).to_lowercase();
+                    let ok = said.contains("x-secpar-key: k\r\n") && said.contains("cf-connecting-ip: 127.0.0.1\r\n") && !said.contains("6.6.6.6") && said.starts_with("get /v1/me?a=1 ");
+                    let _ = tokio::io::AsyncWriteExt::write_all(&mut tcp, format!("HTTP/1.1 {}\r\ncontent-length: 2\r\n\r\nhi", if ok { "200 OK" } else { "400 No" }).as_bytes()).await;
+                });
+            }
+        });
+        let saved = home.0.saved.lock().unwrap().clone().unwrap();
+        *home.0.inside.lock().unwrap() = Some(Inside { port, key: "k".into() });
+        *home.0.tls.lock().unwrap() = saved.tls();
+
+        let made = rcgen::generate_simple_self_signed(vec!["host".into()]).unwrap();
+        let identity = Identity(made.cert.der().to_vec(), made.signing_key.serialize_der());
+        let store: Arc<Mutex<dyn PairingStore>> = Arc::new(Mutex::new(Store));
+        let agent = Agent::start(&identity, store, Arc::new(Nobody), "127.0.0.1:0".parse().unwrap(), Duration::from_secs(5), None).await.unwrap();
+        agent.set_home(home.clone());
+        let outside = agent.listen_outside("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        agent.set_ways(vec!["127.0.0.1:1".into(), outside.addr.to_string()]);
+        for _ in 0..50 {
+            if secpar_home::known("lakeside").is_some_and(|k| k.ways.len() == 2) { break; }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let there = secpar_home::dial("lakeside").await.unwrap();
+        assert!(there.direct);
+        let base = secpar_home::base(&secpar_home::origin("lakeside"));
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let answer = client.get(format!("{base}/v1/me?a=1")).header("cf-connecting-ip", "6.6.6.6").header("x-secpar-key", "guess").send().await.unwrap();
+        assert_eq!(answer.status(), 200);
+
+        // Asked for by any other name, the port is the computer's own.
+        let pin = ring::digest::digest(&ring::digest::SHA256, &identity.0).as_ref().try_into().unwrap();
+        let tcp = tokio::net::TcpStream::connect(outside.addr).await.unwrap();
+        let tls = tokio_rustls::TlsConnector::from(secpar_network::seal::client(pin));
+        tls.connect("host".try_into().unwrap(), tcp).await.unwrap();
+
+        // Another server under this name is not the one they know.
+        let fake = Saved::new("lakeside").unwrap();
+        *home.0.tls.lock().unwrap() = fake.tls();
+        let refused = tokio::time::timeout(Duration::from_millis(900), secpar_home::dial("lakeside")).await;
+        assert!(!matches!(refused, Ok(Ok(_))));
+    }
+
+    struct Store;
+    impl PairingStore for Store {
+        fn take_otp(&mut self, _: &str) -> bool { false }
+        fn add_device(&mut self, _: &str) -> std::io::Result<(String, String)> { Err(std::io::Error::other("no")) }
+        fn auth(&self, _: &str) -> Result<String, &'static str> { Err("unauthorized") }
+        fn revoke(&mut self, _: &str) -> std::io::Result<()> { Ok(()) }
+        fn has(&self, _: &str) -> bool { false }
+        fn ticket(&self, _: &str) -> [u8; 32] { [0; 32] }
+    }
+    struct Nobody;
+    impl Handlers for Nobody {
+        fn pc_info(&self) -> BoxFut<crate::proto::PcInfo> { Box::pin(async { crate::proto::PcInfo { id: "pc".into(), name: String::new(), user: String::new(), macs: vec![], os: String::new() } }) }
+        fn caps(&self) -> Vec<String> { vec![] }
+        fn session(&self, _: &str, _: Outbox) -> Box<dyn Session> { Box::new(Quiet) }
+    }
+    struct Quiet;
+    impl Session for Quiet {
+        fn on_msg(&mut self, _: crate::proto::ClientMsg) -> Option<crate::proto::ServerMsg> { None }
+    }
+}

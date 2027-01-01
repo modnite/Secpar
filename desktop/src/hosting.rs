@@ -98,10 +98,12 @@ pub struct Panel {
     sample: bool,
     /// Linux: Wake on LAN is set up here. Checked once when the settings show, and after setup.
     wake_ready: Option<bool>,
+    home: crate::home_server::Panel,
 }
 impl Panel {
     pub fn new(ctx: egui::Context) -> Self {
         let (tx, mut commands) = mpsc::channel(8);
+        let home = crate::home_server::Panel::new(ctx.clone());
         let (events, rx) = mpsc::channel(8);
         let sample = cfg!(feature = "ui-review")
             && std::env::var_os("SECPAR_REVIEW_SCREENSHOT_TO").is_some();
@@ -234,6 +236,7 @@ impl Panel {
             last_refresh: Instant::now() - Duration::from_secs(10),
             sample,
             wake_ready: None,
+            home,
         }
     }
     /// Takes in the host's answers and refreshes its state every few seconds.
@@ -527,6 +530,7 @@ impl Panel {
                     }
                 });
             }
+            self.home.ui(ui);
             if config.get("relay_for_others").is_some() { design::group(ui, "Community", |ui| self.relay_ui(ui, &config)); }
             design::group(ui, "Startup", |ui| {
                 self.setting_toggle(ui, &config, "autostart", "Start in tray", TIP_TRAY);
@@ -809,6 +813,7 @@ impl Panel {
                     }
                 });
             }
+            self.home.ui(ui);
             if config.get("relay_for_others").is_some() { design::group(ui, "Community", |ui| self.relay_ui(ui, &config)); }
             design::group(ui, "Startup", |ui| {
                 self.setting_toggle(ui,&config,"autostart","Start in tray",TIP_TRAY);

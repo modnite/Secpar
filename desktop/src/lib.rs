@@ -40,6 +40,7 @@ mod design;
 mod scripts;
 mod wake;
 mod dialogs;
+mod home_server;
 mod files;
 pub mod gamepad;
 mod hosting;
@@ -244,9 +245,17 @@ pub fn offer_file(path: String) -> Result<(), String> {
     Ok(())
 }
 
+/// What this app knows about account servers inside other people's apps, kept beside the settings.
+fn known_servers() {
+    if let Some(path) = client_settings::path() {
+        secpar_home::keep_in(path.with_file_name("servers.json"));
+    }
+}
+
 /// A second display in its own window (`--view`, started by the main window).
 pub fn run_viewer() -> eframe::Result {
     met_store::start(false);
+    known_servers();
     viewer::run()
 }
 
@@ -258,6 +267,7 @@ static RETURN_TO_COLD_TRAY: std::sync::atomic::AtomicBool = std::sync::atomic::A
 pub fn run() -> eframe::Result {
     let _ = rustls::crypto::ring::default_provider().install_default();
     met_store::start(true);
+    known_servers();
     let rgba = image::load_from_memory(include_bytes!("../../assets/branding/secpar-icon.png"))
         .expect("Secpar icon")
         .to_rgba8();

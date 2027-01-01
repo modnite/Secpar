@@ -11,6 +11,9 @@ pub struct Saved {
     pub name: String,
     pub on: bool,
     pub signups: bool,
+    /// When the owner last saved a backup, in Unix seconds.
+    #[serde(default)]
+    pub backed_up: u64,
     /// Proves to the meeting point that the name is ours.
     meeting: String,
     certificate: String,
@@ -30,7 +33,7 @@ impl Saved {
         let mut meeting = [0u8; 32];
         ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut meeting).map_err(|_| no(()))?;
         Ok(Self {
-            name: name.into(), on: true, signups: true,
+            name: name.into(), on: true, signups: true, backed_up: 0,
             meeting: B64.encode(meeting), certificate: B64.encode(certificate.der()), key: B64.encode(pair.serialize_der()),
             signing: signing_key().ok_or_else(|| no(()))?,
         })
@@ -44,7 +47,7 @@ impl Saved {
         secpar_network::server::home_name_ok(&self.name) && self.meeting_key().len() == 32 && self.tls().is_some() && self.signing["d"].is_string()
     }
     pub fn store(&self, dir: &Path) -> bool {
-        let _ = std::fs::create_dir_all(dir);
+        closed_folder(dir);
         let temp = dir.join("server.tmp");
         let Ok(bytes) = serde_json::to_vec(self) else { return false };
         write_closed(&temp, &bytes) && std::fs::rename(&temp, dir.join(FILE)).is_ok()
@@ -73,6 +76,12 @@ impl Saved {
             .ok()
             .map(Arc::new)
     }
+}
+
+pub fn closed_folder(dir: &Path) {
+    let _ = std::fs::create_dir_all(dir);
+    #[cfg(unix)]
+    let _ = std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700));
 }
 
 /// Only this account may read it. On Windows the folder sees to that.

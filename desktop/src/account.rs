@@ -13,14 +13,20 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 const ORIGIN: &str = secpar_network::server::DEFAULT_ORIGIN;
-/// The account server this app uses: a self-hosted one from Settings, or Secpar's.
+/// Where to reach the account server this app uses: a self-hosted one from Settings, or Secpar's.
 pub(crate) fn origin() -> String {
+    secpar_home::base(&server())
+}
+fn server() -> String {
     secpar_network::server::normalize(&crate::client_settings::Settings::load().server).ok().flatten().unwrap_or_else(|| ORIGIN.into())
 }
 /// The account service's client. Plain http is allowed only for a self-hosted server on the local
 /// network, which `secpar_network::server::normalize` checked when it was saved.
 pub(crate) fn http(base: &str) -> reqwest::ClientBuilder {
-    Client::builder().https_only(base.starts_with("https://")).redirect(reqwest::redirect::Policy::none())
+    let client = Client::builder();
+    // The port on this computer that leads to a server inside an app.
+    let client = if base.starts_with("http://127.0.0.1:") { client.no_proxy() } else { client };
+    client.https_only(base.starts_with("https://")).redirect(reqwest::redirect::Policy::none())
 }
 const CREDENTIAL: &str = "account-session";
 
@@ -2682,7 +2688,9 @@ pub fn start(ctx: eframe::egui::Context) -> (mpsc::Sender<Command>, mpsc::Receiv
                         Command::Auth(crate::signin::Request::Server(origin))=>{
                             // A server is saved only once it answers like a Secpar account server.
                             let base=origin.clone().unwrap_or_else(||ORIGIN.into());
-                            let answer=match http(&base).timeout(Duration::from_secs(8)).build() {
+                            secpar_home::forget(&base);
+                            let base=secpar_home::base(&base);
+                            let answer=match http(&base).timeout(Duration::from_secs(12)).build() {
                                 Ok(client)=>match client.get(format!("{base}/health")).send().await {
                                     Ok(r) if r.status().is_success()=>r.json::<Value>().await.ok().filter(|v|v["service"]=="secpar-accounts").map(|_|client),
                                     _=>None,
