@@ -290,6 +290,10 @@ impl Backend {
         // The engine copy older versions made in the data folder is no longer used.
         let _ = std::fs::remove_dir_all(host.directory.join("engine"));
         if let Some(base) = crate::rendezvous::url() {
+            let registered = secpar_host_core::rendezvous::RelaySource::relay_registered(&*host.store.lock().unwrap());
+            if let Some(old) = secpar_host_core::rendezvous::old_relay(&host.directory, registered) {
+                crate::rendezvous::start(handle.clone(), host.store.clone(), old.into());
+            }
             crate::rendezvous::start(handle.clone(), host.store.clone(), base.into());
             // Friends connect through the account server's relay: Secpar's own, or a self-hosted one.
             match &host.account {

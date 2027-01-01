@@ -1858,13 +1858,18 @@ impl Api {
         let challenge = self
             .call(Method::POST, "/v1/host-enrollment/start", None)
             .await?;
+        let origin = challenge["origin"].clone();
         let proof = host("host_enrollment_proof", json!({"challenge":challenge}))
             .await
             .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
         // No user session crosses the pipe. Only the one-use proof and resulting machine credential do.
-        let registration = self
+        let mut registration = self
             .call(Method::POST, "/v1/host-enrollment/finish", Some(proof))
             .await?;
+        // The service checks the credential at Secpar's own server unless it is told of another one.
+        if origin.is_string() && origin != ORIGIN {
+            registration["origin"] = origin;
+        }
         match host("host_account_install", json!({"registration":registration})).await {
             Ok(state) => serde_json::from_value(state)
                 .map_err(|_| (StatusCode::BAD_GATEWAY, "Invalid host link response".into())),
@@ -3350,7 +3355,8 @@ mod tests {
         let (base, server) = server(vec![
             (
                 "POST /v1/host-enrollment/start ",
-                json!({"challenge":"1".repeat(64),"owner":"me"}).to_string(),
+                json!({"challenge":"1".repeat(64),"owner":"me","origin":"https://den.home.secpar.win"})
+                    .to_string(),
             ),
             ("POST /v1/host-enrollment/finish ", registration.to_string()),
         ]);
@@ -3374,7 +3380,9 @@ mod tests {
                             json!({"certificate":"public-fixture","proof":"one-use-proof"})
                         }
                         "host_account_install" => {
-                            assert_eq!(args["registration"], registration);
+                            let mut expected = registration.clone();
+                            expected["origin"] = json!("https://den.home.secpar.win");
+                            assert_eq!(args["registration"], expected);
                             json!({"computer":registration["computer"],"owner":"me","online":true})
                         }
                         _ => panic!("unexpected local command"),

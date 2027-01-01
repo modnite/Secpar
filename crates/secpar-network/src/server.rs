@@ -4,6 +4,14 @@
 /// Secpar's own account server.
 pub const DEFAULT_ORIGIN: &str = "https://accounts.secpar.win";
 
+/// The relay of the project Secpar started from. The owner's devices met there up to 4.4.4.
+pub const OLD_RELAY: &str = "wss://pcr-rendezvous.sadikhossain747.workers.dev";
+/// Where to meet a computer whose saved relay is `url`. Hosts have been on Secpar's own relay with
+/// the same key all along, so what was saved for the old one works there.
+pub fn relay_now(url: &str) -> &str {
+    if url.trim_end_matches('/') == OLD_RELAY { "wss://relay.secpar.win" } else { url }
+}
+
 /// An account server inside somebody's app goes by a name of its own. It has no address: the apps
 /// find it through Secpar's meeting point and where it was before (crates/secpar-home).
 pub const HOME: &str = ".home.secpar.win";
@@ -94,7 +102,7 @@ pub fn normalize(typed: &str) -> Result<Option<String>, &'static str> {
 
 #[cfg(test)]
 mod origin_tests {
-    use super::{normalize, valid_origin};
+    use super::{normalize, valid_origin, relay_now, OLD_RELAY};
     #[test]
     fn accepts_secpar_and_self_hosted_servers() {
         for good in ["https://accounts.secpar.win", "https://secpar.example.com:8443", "http://192.168.1.20:8787", "http://localhost:8787", "http://nas.local", "http://100.101.1.2", "http://10.0.0.5"] {
@@ -106,6 +114,11 @@ mod origin_tests {
         for bad in ["http://secpar.example.com", "http://8.8.8.8", "https://", "https://a.b/path", "https://a.b/", "https://user@a.b", "ftp://a.b", "https://a.b?x", "https://a.b:0", "https://a.b:99999", "accounts.secpar.win"] {
             assert!(!valid_origin(bad), "{bad}");
         }
+    }
+    #[test]
+    fn a_ticket_saved_for_the_old_relay_is_used_on_ours() {
+        assert_eq!(relay_now(&format!("{OLD_RELAY}/")), "wss://relay.secpar.win");
+        assert_eq!(relay_now("wss://relay.example.com"), "wss://relay.example.com");
     }
     #[test]
     fn typed_addresses_become_origins() {

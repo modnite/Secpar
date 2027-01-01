@@ -73,6 +73,10 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         account.keep_friends(dir.join("friends.json"));
     }
     if let Some(url) = remote::url() {
+        let registered = secpar_host_core::rendezvous::RelaySource::relay_registered(&*store.lock().unwrap());
+        if let Some(old) = secpar_host_core::rendezvous::old_relay(&dir, registered) {
+            tokio::spawn(remote::rendezvous::run(agent.clone(), store.clone(), old.into()));
+        }
         tokio::spawn(remote::rendezvous::run(agent.clone(), store.clone(), url.into()));
         // Friends connect through the account server's relay: Secpar's own, or a self-hosted one.
         match &account {

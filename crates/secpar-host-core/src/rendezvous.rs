@@ -17,13 +17,24 @@ use tokio_tungstenite::tungstenite::{self, Message};
 
 const BACKOFF_S: [u64; 5] = [1, 2, 5, 10, 30];
 
-/// The deployed Worker; `PCR_RENDEZVOUS_URL` at build time overrides it (empty turns it off).
-const DEFAULT_URL: &str = "wss://pcr-rendezvous.sadikhossain747.workers.dev";
-
-/// Secpar's own relay, which also serves friends (`/v1/guest`). Hosts stay connected to the
-/// relay above for their owners' devices and connect here too, and tell the account service
-/// this one is where friends reach them.
+/// Secpar's own relay, for the owner's devices and friends. `PCR_RENDEZVOUS_URL` at build time
+/// sets another one for the owner's devices (empty turns it off).
 pub const FRIENDS_URL: &str = "wss://relay.secpar.win";
+
+/// The relay the owner's devices used up to 4.4.4, if this host was set up then: devices that are
+/// not updated yet only know that one. They get the new address on their next connection. A host
+/// set up later never goes there. `dir` is where the host keeps its files.
+pub fn old_relay(dir: &std::path::Path, registered: bool) -> Option<&'static str> {
+    let fresh = dir.join("own-relay");
+    if fresh.exists() || url() != Some(FRIENDS_URL) {
+        return None;
+    }
+    if !registered {
+        let _ = std::fs::write(&fresh, b"");
+        return None;
+    }
+    Some(secpar_network::server::OLD_RELAY)
+}
 
 /// Where friends (and, on a self-hosted server, every device) reach this host: Secpar's relay for
 /// Secpar's account server, otherwise the self-hosted server's own address, which serves the relay
@@ -63,7 +74,7 @@ where
 
 /// The Worker's base URL, or None when remote access is built out.
 pub fn url() -> Option<&'static str> {
-    let u = option_env!("PCR_RENDEZVOUS_URL").unwrap_or(DEFAULT_URL);
+    let u = option_env!("PCR_RENDEZVOUS_URL").unwrap_or(FRIENDS_URL);
     (!u.is_empty()).then_some(u)
 }
 
@@ -237,6 +248,17 @@ pub async fn run(agent: AgentHandle, source: Arc<Mutex<dyn RelaySource>>, base: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_hosts_from_before_stay_on_the_old_relay() {
+        let dir = std::env::temp_dir().join(format!("secpar-old-relay-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(old_relay(&dir, true).is_some());
+        assert_eq!(old_relay(&dir, false), None);
+        // Set up after the move, and registered with Secpar's relay since.
+        assert_eq!(old_relay(&dir, true), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn signatures_match_the_worker_vectors() {
