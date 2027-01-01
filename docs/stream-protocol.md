@@ -22,7 +22,7 @@ All integers are big-endian.
   - `"smooth":true` asks for a smaller picture rather than fewer frames when the host's encoder is too slow for both. Absent means the size asked for stays and the frame rate gives way.
 - `stream.ready` field rules:
   - `session` is a random u32.
-  - `key` is a fresh random AES-256 key for this session only. It travels over TLS and nowhere else.
+  - `key` is a fresh random AES-256 key for this session only. It travels over TLS, and inside the sealed connection when something passes it along ("Sealed connections" in `docs/remote-protocol.md`).
   - `port` is the host's UDP port for this session: 47998 when free (the port UPnP maps for access from anywhere), otherwise any. The agent advertises `stream` in `caps`.
   - `"chroma":"444"` is present when the frames carry full colour; `w`/`h` stay the picture's size.
   - `encoder` is present when the host's encoder holds the picture back: `"slow"` (it can't keep the frame rate asked for) or `"software"` (no graphics chip encodes, the processor does). It comes and goes with later `stream.ready`s of the same session.
