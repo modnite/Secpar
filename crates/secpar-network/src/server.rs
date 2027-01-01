@@ -102,7 +102,7 @@ pub fn normalize(typed: &str) -> Result<Option<String>, &'static str> {
 
 #[cfg(test)]
 mod origin_tests {
-    use super::{normalize, valid_origin};
+    use super::{normalize, valid_origin, relay_now, OLD_RELAY};
     #[test]
     fn accepts_secpar_and_self_hosted_servers() {
         for good in ["https://accounts.secpar.win", "https://secpar.example.com:8443", "http://192.168.1.20:8787", "http://localhost:8787", "http://nas.local", "http://100.101.1.2", "http://10.0.0.5"] {
