@@ -10,6 +10,9 @@ export interface PasswordEnv {
   RESEND_API_KEY?: string;
   /** A self-hosted server with no email provider: codes go to the server's log instead
    * (docs/self-hosting.md). Never set on Secpar's own server. */
+  /** "1": the account server inside the app, which has no email. People are known by their
+   * username, and its owner passes on the codes for forgotten passwords. */
+  NO_EMAIL?: string;
   MAIL_LOG?: string;
   EMAIL_FROM?: string;
   GRANT_PRIVATE_JWK: string;
@@ -149,6 +152,14 @@ function mailReady(env: PasswordEnv) {
       "mail_unavailable",
     );
 }
+/** Accounts without an email keep an address nobody can have, made from the username. */
+async function nameAddress(env: PasswordEnv, name: unknown): Promise<string> {
+  const lower = typeof name === "string" ? name.trim().toLowerCase() : "";
+  if (!/^[a-z0-9_]{3,30}$/.test(lower))
+    fail(400, "Use a username of 3 to 30 letters, numbers or underscores. Capitals do not matter.", "invalid_username");
+  const has = await q(env, "SELECT p.email FROM password_accounts p JOIN accounts a ON a.id=p.user_id WHERE a.handle_lower=?", lower).first<{ email: string }>();
+  return has?.email ?? `${lower}@home.invalid`;
+}
 function newCode(): string {
   // Uniform over 000000 to 999999: reject the biased tail of the 32 bit range.
   const limit = Math.floor(2 ** 32 / 1_000_000) * 1_000_000;
@@ -280,7 +291,7 @@ export async function passwordRoutes(
     const route = path.slice("/v1/app/".length);
     if (route === "register" || route === "forgot" || route === "resend") {
       mailReady(env);
-      const address = email(b.email);
+      const address = env.NO_EMAIL === "1" ? await nameAddress(env, route === "register" ? b.handle : b.email) : email(b.email);
       await rate(env, request, route, address);
       let account = await q(
         env,
@@ -301,8 +312,9 @@ export async function passwordRoutes(
           try {
             await env.DB.batch([
               q(env, "INSERT INTO accounts(id,github_id,handle,handle_lower,name) VALUES(?,?,?,?,?)", id, `password:${id}`, b.handle, lower, b.handle),
-              q(env, "INSERT INTO password_accounts(user_id,email,password_hash,created) VALUES(?,?,?,?)", id, address, encoded, now()),
+              q(env, "INSERT INTO password_accounts(user_id,email,password_hash,created,verified) VALUES(?,?,?,?,?)", id, address, encoded, now(), env.NO_EMAIL === "1" ? 1 : 0),
             ]);
+            if (env.NO_EMAIL === "1") return json({ verified: true }, 201);
             account = { user_id: id, verified: 0 };
           } catch {
             // A competing signup may have won the unique email constraint or the username.
@@ -376,7 +388,7 @@ export async function passwordRoutes(
       return startSession(env, waiting.user_id, waiting.password_hash, waiting.device, sendFetch, platformOf(b.platform));
     }
     // verify and reset: an email, the code from it, and for reset the new password.
-    const address = email(b.email);
+    const address = env.NO_EMAIL === "1" ? await nameAddress(env, b.email) : email(b.email);
     const code = codeOf(b.code);
     const purpose = route === "verify" ? "verify" : "reset";
     await rate(env, request, "code", address);

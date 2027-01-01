@@ -250,6 +250,21 @@ fn kill_on_close_job() -> Option<windows::core::Owned<windows::Win32::Foundation
     }
 }
 
+/// Ends a program this one started together with it, crash included.
+pub fn hold(child: &tokio::process::Child) {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::JobObjects::AssignProcessToJobObject;
+    struct Job(windows::core::Owned<HANDLE>);
+    // SAFETY: a job handle may be used from any thread; this one is never closed.
+    unsafe impl Send for Job {}
+    unsafe impl Sync for Job {}
+    static JOB: std::sync::OnceLock<Option<Job>> = std::sync::OnceLock::new();
+    if let (Some(job), Some(process)) = (JOB.get_or_init(|| kill_on_close_job().map(Job)), child.raw_handle()) {
+        // SAFETY: both handles are open.
+        let _ = unsafe { AssignProcessToJobObject(*job.0, HANDLE(process)) };
+    }
+}
+
 /// The data folder holds device tokens and keys: SYSTEM and Administrators only, nothing inherited.
 fn lock_down(dir: &std::path::Path) {
     use std::os::windows::process::CommandExt;

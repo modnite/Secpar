@@ -220,6 +220,8 @@ struct Backend {
     name: String,
     /// The host data directory.
     directory: PathBuf,
+    /// An account server of the owner's own, if they started one.
+    home: secpar_host_core::home::Home,
     agent: Mutex<Option<AgentHandle>>,
     /// The account that vouches for this computer, or the desktop user when unlinked.
     owner: Mutex<String>,
@@ -269,6 +271,8 @@ impl Backend {
         tokio::task::spawn_blocking(|| { let _ = thumb::available(); });
         let handle=Agent::start(&host.identity,host.store.clone(),host.clone(),std::net::SocketAddr::from(([0, 0, 0, 0], host_port())),Duration::from_secs(60),crate::rendezvous::url().map(str::to_owned)).await.map_err(|_|"Could not start Secpar hosting on its port. Check whether another Secpar instance is open.")?;
         handle.wait_at_saved(host.directory.join("introductions.json"));
+        handle.set_home(host.home.clone());
+        tokio::spawn(host.home.clone().run());
         {
             let (s, pc) = (host.store.clone(), host.store.lock().unwrap().id().to_string());
             tokio::spawn(secpar_host_core::outside::run(handle.clone(), pc, move || s.lock().unwrap().config().direct_connections, |line| eprintln!("{line}")));
@@ -384,6 +388,7 @@ impl Backend {
             store,
             identity,
             name: machine_name(),
+            home: secpar_host_core::home::Home::open(directory.join("accounts"), |line| eprintln!("secpar: {line}"), |_| {}),
             directory,
             agent: Mutex::new(None),
             owner: Mutex::new(desktop_user()),
@@ -416,6 +421,9 @@ impl Backend {
         Ok(link.to_string())
     }
     async fn command(&self, command: &str, args: Value) -> Result<Value, String> {
+        if let Some(answer) = secpar_host_core::home::commands::command(&self.home, command, &args).await {
+            return Ok(answer);
+        }
         match command {
             "get_state" => {
                 let connected = self

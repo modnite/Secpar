@@ -17,6 +17,8 @@ pub struct App {
     pub identity: tls::Identity,
     pub account: Result<Arc<crate::host_account::Account>, String>,
     pub outgoing: files::Outgoing,
+    /// An account server of the owner's own, if they started one.
+    pub home: secpar_host_core::home::Home,
     pub net: Arc<Mutex<net::NetStatus>>,
     /// Display names of friends with a running session and the device each came from, by account id.
     pub friends: Arc<Mutex<std::collections::HashMap<String, (String, String)>>>,
@@ -59,6 +61,10 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     }
     let agent = crate::agent::Agent::start(&identity, store.clone(), host, "0.0.0.0:48999".parse()?, Duration::from_secs(30)).await?;
     agent.wait_at_saved(dir.join("introductions.json"));
+    secpar_home::keep_in(dir.join("servers.json"));
+    let home = secpar_host_core::home::Home::open(dir.join("accounts"), crate::log::line, crate::service::hold);
+    agent.set_home(home.clone());
+    tokio::spawn(home.clone().run());
     {
         let (s, pc) = (store.clone(), store.lock().unwrap().pc_id().to_string());
         tokio::spawn(secpar_host_core::outside::run(agent.clone(), pc, move || s.lock().unwrap().config().direct_connections, crate::log::line));
@@ -132,7 +138,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
             move || !a.connected().is_empty(),
         ));
     }
-    let app = Arc::new(App { store, agent, fp: identity.fingerprint_hex.clone(), identity, account, outgoing, net, friends });
+    let app = Arc::new(App { store, agent, fp: identity.fingerprint_hex.clone(), identity, account, outgoing, home, net, friends });
     let weak = Arc::downgrade(&app);
     if let Ok(account) = &app.account {
         let weak = weak.clone();

@@ -64,7 +64,8 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
     args: Value,
 ) -> Result<Value, String> {
     let request = format!("{}\n", json!({"id":1,"cmd":command,"args":args}));
-    if request.len() > 16384 {
+    // A piece of a backup is the one long thing said to the host.
+    if request.len() > if command == "home_restore_part" { 400 << 10 } else { 16384 } {
         return Err("Invalid host request".into());
     }
     stream

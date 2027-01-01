@@ -6,7 +6,7 @@
 const MAX_SOCKETS = 24;
 
 export class Events {
-  constructor(private state: DurableObjectState) {
+  constructor(protected state: DurableObjectState) {
     // Keep-alives are answered without waking the object.
     this.state.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
   }

@@ -273,6 +273,13 @@ impl Account {
         let inner = self.inner.lock().await;
         inner.registration.as_ref().map_or(self.origin.clone(), |r| self.base(r).to_string())
     }
+    /// For an account server inside an app, which is behind a port on this computer: no proxy.
+    fn near(&self) -> &Client {
+        static NEAR: std::sync::OnceLock<Client> = std::sync::OnceLock::new();
+        NEAR.get_or_init(|| {
+            Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(20)).build().unwrap_or_else(|_| self.client.clone())
+        })
+    }
     async fn request(&self, registration: &Registration, method: Method, path: &str) -> Result<serde_json::Value, (StatusCode, String)> {
         self.request_json(registration, method, path, None).await
     }
@@ -312,8 +319,10 @@ impl Account {
         path: &str,
         body: Option<serde_json::Value>,
     ) -> Result<serde_json::Value, (StatusCode, String)> {
+        let origin = self.base(registration);
+        let client = if secpar_home::is_home(origin) { self.near() } else { client };
         let request = client
-            .request(method, format!("{}{path}", self.base(registration)))
+            .request(method, format!("{}{path}", secpar_home::base(origin)))
             .bearer_auth(&registration.credential);
         let request = if let Some(body) = body { request.json(&body) } else { request };
         // A waiting request is held by the service for up to 25 seconds.
@@ -422,7 +431,8 @@ impl Account {
         #[derive(Deserialize)]
         struct Keys { keys: Vec<crate::guest_grant::PublicKey> }
         let origin = self.origin().await;
-        let mut response = self.client.get(format!("{origin}/.well-known/jwks.json")).send().await
+        let client = if secpar_home::is_home(&origin) { self.near() } else { &self.client };
+        let mut response = client.get(format!("{}/.well-known/jwks.json", secpar_home::base(&origin))).send().await
             .map_err(|_| "Could not reach Secpar accounts")?;
         if !response.status().is_success() { return Err("Could not read signing keys".into()); }
         let mut bytes = Vec::new();

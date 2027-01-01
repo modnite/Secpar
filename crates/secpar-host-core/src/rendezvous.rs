@@ -29,7 +29,8 @@ pub const FRIENDS_URL: &str = "wss://relay.secpar.win";
 /// Secpar's account server, otherwise the self-hosted server's own address, which serves the relay
 /// paths (`/v1/host`, `/v1/phone`, `/v1/guest`, `/v1/turn`) next to the account service.
 pub fn relay_for(account_origin: &str) -> String {
-    if account_origin == crate::account_link::ORIGIN {
+    // A server inside an app has no relay: its people meet where Secpar's do.
+    if account_origin == crate::account_link::ORIGIN || secpar_home::is_home(account_origin) {
         return FRIENDS_URL.into();
     }
     match account_origin.split_once("://") {

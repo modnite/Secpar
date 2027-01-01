@@ -73,7 +73,7 @@ pub fn first_bytes(seal: &str) -> Option<Vec<u8>> {
 /// Accepts one certificate only, by its SHA-256.
 #[derive(Debug)]
 pub struct Pinned {
-    fingerprint: [u8; 32],
+    fingerprint: Option<[u8; 32]>,
     provider: Arc<rustls::crypto::CryptoProvider>,
 }
 
@@ -82,6 +82,12 @@ pub const CHANGED: &str = "Host certificate changed";
 
 /// A TLS client that accepts only the certificate with this SHA-256.
 pub fn client(fingerprint: [u8; 32]) -> Arc<rustls::ClientConfig> {
+    client_for(Some(fingerprint))
+}
+
+/// The same for a first meeting, when there is no certificate to compare with yet: the caller
+/// keeps the one it was given and asks for it from then on.
+pub fn client_for(fingerprint: Option<[u8; 32]>) -> Arc<rustls::ClientConfig> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     Arc::new(
         rustls::ClientConfig::builder_with_provider(provider.clone())
@@ -95,7 +101,7 @@ pub fn client(fingerprint: [u8; 32]) -> Arc<rustls::ClientConfig> {
 
 impl ServerCertVerifier for Pinned {
     fn verify_server_cert(&self, end: &CertificateDer<'_>, _: &[CertificateDer<'_>], _: &ServerName<'_>, _: &[u8], _: UnixTime) -> Result<ServerCertVerified, rustls::Error> {
-        if ring::digest::digest(&ring::digest::SHA256, end.as_ref()).as_ref() != self.fingerprint {
+        if self.fingerprint.is_some_and(|f| ring::digest::digest(&ring::digest::SHA256, end.as_ref()).as_ref() != f) {
             return Err(rustls::Error::General(CHANGED.into()));
         }
         Ok(ServerCertVerified::assertion())

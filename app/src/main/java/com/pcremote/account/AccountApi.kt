@@ -518,7 +518,7 @@ class AccountApi(sessionToken: String? = null, private val transport: AccountTra
     override suspend fun photo(handle: String, version: String): ByteArray = withContext(Dispatchers.IO) {
         argument(AccountText.cleanUsername(handle) == handle && Avatars.VERSION.matches(version))
         val token = bearer ?: throw AccountException(AccountError.SIGN_IN_REQUIRED)
-        val response = try { transport.execute(AccountRequest("GET", "${AccountServer.origin}/v1/avatars/$handle/$version", token, null)) }
+        val response = try { transport.execute(AccountRequest("GET", "${AccountServer.base}/v1/avatars/$handle/$version", token, null)) }
             catch (e: AccountException) { throw e } catch (_: java.io.IOException) { throw AccountException(AccountError.NETWORK) }
         if (response.status !in 200..299 || response.body.isEmpty() || response.body.size > Avatars.MAX_UPLOAD) throw AccountException(AccountError.REQUEST_FAILED)
         response.body
@@ -661,7 +661,7 @@ class AccountApi(sessionToken: String? = null, private val transport: AccountTra
     private suspend fun call(method: String, path: String, body: JsonObject? = null, authenticated: Boolean = true, plain: Boolean = false, image: ByteArray? = null): JsonElement = withContext(Dispatchers.IO) {
         val token = if (authenticated) bearer ?: throw AccountException(AccountError.SIGN_IN_REQUIRED) else null
         try {
-            val response = transport.execute(AccountRequest(method, AccountServer.origin + path, token, body?.toString(), image))
+            val response = transport.execute(AccountRequest(method, AccountServer.base + path, token, body?.toString(), image))
             valid(response.body.size <= MAX_BODY)
             val data = if (response.body.isEmpty()) JsonNull else Json.parseToJsonElement(response.body.decodeToString(throwOnInvalidSequence = true))
             if (response.status !in 200..299) {

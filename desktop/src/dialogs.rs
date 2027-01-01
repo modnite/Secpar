@@ -11,6 +11,10 @@ pub const UNAVAILABLE: &str = "No file picker is available here. Drop files on t
 pub fn pick_files() -> Result<Vec<PathBuf>, String> {
     imp::pick_files()
 }
+/// One file, asked for under `title`. `None` when the dialog was cancelled.
+pub fn pick_file(title: &str) -> Result<Option<PathBuf>, String> {
+    imp::pick_file(title).map_err(|e| if e == UNAVAILABLE { "No file picker is available here.".into() } else { e })
+}
 /// One picture for a profile photo. `None` when the dialog was cancelled.
 pub fn pick_image() -> Result<Option<PathBuf>, String> {
     imp::pick_image()
@@ -55,10 +59,16 @@ mod imp {
     }
 
     pub fn pick_image() -> Result<Option<PathBuf>, String> {
+        one("Choose a photo", "Images\0*.png;*.jpg;*.jpeg;*.webp\0")
+    }
+    pub fn pick_file(title: &str) -> Result<Option<PathBuf>, String> {
+        one(title, "All files\0*.*\0")
+    }
+    fn one(title: &str, filter: &str) -> Result<Option<PathBuf>, String> {
         let mut buffer = vec![0u16; 4096];
-        let title = wide("Choose a photo");
+        let title = wide(title);
         // Filter pairs end with an extra NUL: the name, then the patterns.
-        let mut filter: Vec<u16> = "Images\0*.png;*.jpg;*.jpeg;*.webp\0".encode_utf16().collect();
+        let mut filter: Vec<u16> = filter.encode_utf16().collect();
         filter.push(0);
         // SAFETY: as in pick_files.
         let ok = unsafe {
@@ -181,6 +191,15 @@ mod imp {
         Ok(text.and_then(|t| lines(&t).into_iter().next()))
     }
 
+    pub fn pick_file(title: &str) -> Result<Option<PathBuf>, String> {
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
+        let text = run(&[
+            ("kdialog", vec!["--title".into(), title.into(), "--getopenfilename".into(), home]),
+            ("zenity", vec!["--file-selection".into(), format!("--title={title}")]),
+        ])?;
+        Ok(text.and_then(|t| lines(&t).into_iter().next()))
+    }
+
     pub fn pick_folder(start: &Path, title: &str) -> Result<Option<PathBuf>, String> {
         let start = start.to_string_lossy().into_owned();
         let text = run(&[
@@ -262,6 +281,9 @@ mod imp {
     pub fn pick_files() -> Result<Vec<PathBuf>, String> {
         run(FILES, &[])
     }
+    pub fn pick_file(_title: &str) -> Result<Option<PathBuf>, String> {
+        Ok(run(FILES, &[])?.into_iter().next())
+    }
     pub fn pick_folder(start: &Path, title: &str) -> Result<Option<PathBuf>, String> {
         Ok(run(FOLDER, &[start.as_os_str(), title.as_ref()])?.into_iter().next())
     }
@@ -277,6 +299,9 @@ mod imp {
         Err(UNAVAILABLE.into())
     }
     pub fn pick_files() -> Result<Vec<PathBuf>, String> {
+        Err(UNAVAILABLE.into())
+    }
+    pub fn pick_file(_title: &str) -> Result<Option<PathBuf>, String> {
         Err(UNAVAILABLE.into())
     }
     pub fn pick_folder(_start: &Path, _title: &str) -> Result<Option<PathBuf>, String> {

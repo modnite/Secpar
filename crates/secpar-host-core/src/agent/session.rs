@@ -79,7 +79,25 @@ pub(crate) async fn run(tcp: TcpStream, acceptor: tokio_rustls::TlsAcceptor, ctx
     // Only a device on this computer's own network may ask to be trusted without an account.
     let local = place.is_none() && tcp.peer_addr().is_ok_and(|a| same_network(a.ip()));
     let idle = if place.is_some() { ctx.idle.min(SEALED_HELLO) } else { ctx.idle };
-    let Ok(Ok(tls)) = timeout(idle, acceptor.accept(tcp)).await else {
+    let accepted = match ctx.home.get() {
+        None => timeout(idle, acceptor.accept(tcp)).await,
+        // The same port leads to the owner's account server, for those who ask for it by name.
+        Some(home) => {
+            let from = tcp.peer_addr().ok().map(|a| a.ip());
+            let hello = tokio_rustls::LazyConfigAcceptor::new(tokio_rustls::rustls::server::Acceptor::default(), tcp);
+            let Ok(Ok(hello)) = timeout(idle, hello).await else { return };
+            if home.is_for(hello.client_hello().server_name()) {
+                let Some(config) = home.tls() else { return };
+                if let Ok(Ok(tls)) = timeout(idle, hello.into_stream(config)).await {
+                    drop(place);
+                    crate::home::serve(home.clone(), tls, from).await;
+                }
+                return;
+            }
+            timeout(idle, hello.into_stream(acceptor.config().clone())).await
+        }
+    };
+    let Ok(Ok(tls)) = accepted else {
         return;
     };
     let mut visit = None;
@@ -671,6 +689,7 @@ mod guest_tests {
         let admission = guest::GuestAdmission::with_timing(account, Duration::from_millis(20), Duration::from_millis(60));
         let host = Arc::new(Host { admission, seen: Default::default(), locked: AtomicBool::new(false), gates: Default::default(), gone: Default::default(), log: Default::default() });
         let ctx = Arc::new(Ctx {
+            home: Default::default(),
             store: Arc::new(Mutex::new(Store)),
             relay_url: None,
             tls: None,
@@ -1337,6 +1356,7 @@ mod nearby_tests {
     fn ctx(open: bool) -> (Arc<Ctx>, Arc<Mutex<Store>>) {
         let store = Arc::new(Mutex::new(Store { open, ..Default::default() }));
         let ctx = Arc::new(Ctx {
+            home: Default::default(),
             store: store.clone(),
             relay_url: None,
             tls: None,

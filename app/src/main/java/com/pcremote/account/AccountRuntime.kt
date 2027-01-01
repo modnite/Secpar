@@ -15,6 +15,8 @@ import java.security.SecureRandom
 class AccountRuntime private constructor(ctx: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val prefs = ctx.applicationContext.getSharedPreferences("secpar_account", Context.MODE_PRIVATE).also { p ->
+        HomeServer.restore(p.getString("servers", null))
+        HomeServer.persist = { known -> p.edit().putString("servers", known).apply() }
         AccountServer.restore(p.getString("server", null))
         AccountServer.persist = { server -> p.edit().putString("server", server).apply() }
     }

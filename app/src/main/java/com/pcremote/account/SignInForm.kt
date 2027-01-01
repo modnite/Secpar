@@ -34,14 +34,15 @@ object SignInRules {
     }
 
     /** Plain words for a problem the app can see before asking the service. Null means fine. */
-    fun problem(step: SignInStep, reset: Boolean, email: String, password: String, handle: String, code: String): String? = when {
+    fun problem(step: SignInStep, reset: Boolean, email: String, password: String, handle: String, code: String, home: Boolean = false): String? = when {
+        home && (step == SignInStep.SIGN_IN || step == SignInStep.FORGOT) && !handleOk(email.trim()) -> "Enter your username."
         step == SignInStep.SIGN_IN && !emailOk(email) && !handleOk(email.trim()) -> "Enter your username or email address."
         step == SignInStep.SIGN_IN && password.isEmpty() -> "Enter your password."
-        step == SignInStep.SIGN_UP && !emailOk(email) -> "Enter a valid email address."
+        step == SignInStep.SIGN_UP && !home && !emailOk(email) -> "Enter a valid email address."
         step == SignInStep.SIGN_UP && !handleOk(handle.trim()) -> "Use a username of 3 to 30 letters, numbers or underscores."
         step == SignInStep.SIGN_UP && !passwordOk(password) -> "Use a password of 8 to 256 characters."
-        step == SignInStep.FORGOT && !emailOk(email) -> "Enter a valid email address."
-        step == SignInStep.CODE && !(codeOf(code).length == 6 && codeOf(code).all { it in '0'..'9' }) -> "Enter the six digit code from the email."
+        step == SignInStep.FORGOT && !home && !emailOk(email) -> "Enter a valid email address."
+        step == SignInStep.CODE && !(codeOf(code).length == 6 && codeOf(code).all { it in '0'..'9' }) -> if (home) "Enter the six digit code." else "Enter the six digit code from the email."
         step == SignInStep.CODE && reset && !passwordOk(password) -> "Use a password of 8 to 256 characters."
         step == SignInStep.TWO_STEP && !twoStepOk(code) -> "Enter a code"
         step == SignInStep.SERVER && runCatching { AccountServer.normalize(email) }.isFailure -> "Not a server address."
@@ -64,6 +65,7 @@ fun SignInForm(acts: AccountActions, busy: Boolean, modifier: Modifier = Modifie
     var ticket by rememberSaveable { mutableStateOf("") }
     var server by rememberSaveable { mutableStateOf("") }
     var custom by remember { mutableStateOf(if (AccountServer.custom) AccountServer.origin else null) }
+    val home = custom?.let { HomeServer.nameOf(it) } != null
     fun go(next: SignInStep, forReset: Boolean = false) { step = next; reset = forReset; error = ""; info = "" }
     fun signIn() = acts.signIn(email.trim(), password) { note ->
         when {
@@ -86,7 +88,7 @@ fun SignInForm(acts: AccountActions, busy: Boolean, modifier: Modifier = Modifie
         acts.auth(route, body) { note ->
             if (note != null) error = note else then?.invoke()
         }
-    fun sent(forReset: Boolean) { step = SignInStep.CODE; reset = forReset; code = ""; if (forReset) password = ""; error = ""; info = "Code sent to ${email.trim()}" }
+    fun sent(forReset: Boolean) { step = SignInStep.CODE; reset = forReset; code = ""; if (forReset) password = ""; error = ""; info = if (home) "The server's owner has your code" else "Code sent to ${email.trim()}" }
     fun useServer(origin: String?) = acts.setServer(origin) { note ->
         if (note != null) error = note else { custom = origin; go(SignInStep.SIGN_IN) }
     }
@@ -98,12 +100,14 @@ fun SignInForm(acts: AccountActions, busy: Boolean, modifier: Modifier = Modifie
             if (bad != null) error = bad else useServer(AccountServer.normalize(server))
             return
         }
-        val bad = SignInRules.problem(step, reset, email, password, handle, code)
+        val bad = SignInRules.problem(step, reset, email, password, handle, code, home)
         if (bad != null) { error = bad; return }
         val mail = email.trim()
         when {
             step == SignInStep.SIGN_IN -> signIn()
             step == SignInStep.TWO_STEP -> twoStep()
+            // Nothing to confirm there, so straight in.
+            step == SignInStep.SIGN_UP && home -> send("register", mapOf("password" to password, "handle" to handle.trim())) { email = handle.trim(); signIn() }
             step == SignInStep.SIGN_UP -> send("register", mapOf("email" to mail, "password" to password, "handle" to handle.trim())) { sent(false) }
             step == SignInStep.FORGOT -> send("forgot", mapOf("email" to mail)) { sent(true) }
             reset -> send("reset", mapOf("email" to mail, "code" to SignInRules.codeOf(code), "password" to password)) {
@@ -123,9 +127,9 @@ fun SignInForm(acts: AccountActions, busy: Boolean, modifier: Modifier = Modifie
             color = c.text, style = com.pcremote.ui.theme.displayStyle(24))
         if (info.isNotEmpty()) Text(info, color = c.textDim, style = MaterialTheme.typography.bodyMedium)
         // Signing in takes the username too; signing up and resetting need the email for the code.
-        if (step == SignInStep.SERVER) FlatField(server, { server = it }, "secpar.example.com", Modifier.fillMaxWidth(), keyboardType = KeyboardType.Uri, onGo = ::submit)
-        if (step != SignInStep.CODE && step != SignInStep.TWO_STEP && step != SignInStep.SERVER) FlatField(email, { email = it }, if (step == SignInStep.SIGN_IN) "Username or email" else "Email", Modifier.fillMaxWidth().semantics { contentType = ContentType.EmailAddress },
-            keyboardType = KeyboardType.Email, onGo = if (step == SignInStep.FORGOT) ::submit else null)
+        if (step == SignInStep.SERVER) FlatField(server, { server = it }, "Name or address", Modifier.fillMaxWidth(), keyboardType = KeyboardType.Uri, onGo = ::submit)
+        if (step != SignInStep.CODE && step != SignInStep.TWO_STEP && step != SignInStep.SERVER && !(home && step == SignInStep.SIGN_UP)) FlatField(email, { email = it }, if (home) "Username" else if (step == SignInStep.SIGN_IN) "Username or email" else "Email", Modifier.fillMaxWidth().semantics { contentType = if (home) ContentType.Username else ContentType.EmailAddress },
+            keyboardType = if (home) KeyboardType.Ascii else KeyboardType.Email, onGo = if (step == SignInStep.FORGOT) ::submit else null)
         if (step == SignInStep.SIGN_UP) FlatField(handle, { handle = it }, "Username", Modifier.fillMaxWidth().semantics { contentType = ContentType.NewUsername })
         if (step == SignInStep.CODE) FlatField(code, { code = it }, "Six digit code", Modifier.fillMaxWidth().semantics { contentType = ContentType.SmsOtpCode },
             keyboardType = KeyboardType.NumberPassword, mono = true, onGo = if (reset) null else ::submit)
@@ -143,8 +147,8 @@ fun SignInForm(acts: AccountActions, busy: Boolean, modifier: Modifier = Modifie
         PrimaryButton(when {
             step == SignInStep.SIGN_IN || step == SignInStep.TWO_STEP -> "Sign in"
             step == SignInStep.SIGN_UP -> "Create account"
-            step == SignInStep.FORGOT -> "Send code"
-            step == SignInStep.SERVER -> "Save"
+            step == SignInStep.FORGOT -> if (home) "Ask for a code" else "Send code"
+            step == SignInStep.SERVER -> "Use"
             reset -> "Save password"
             else -> "Confirm"
         }, ::submit, modifier = Modifier.fillMaxWidth(), enabled = !busy)
@@ -169,7 +173,7 @@ fun SignInForm(acts: AccountActions, busy: Boolean, modifier: Modifier = Modifie
                     if (custom != null) link("Use Secpar's") { useServer(null) }()
                 }
                 SignInStep.CODE -> {
-                    if (SignInRules.emailOk(email)) link("Send a new code") {
+                    if (if (home) SignInRules.handleOk(email.trim()) else SignInRules.emailOk(email)) link(if (home) "Ask for a new code" else "Send a new code") {
                         if (reset) send("forgot", mapOf("email" to email.trim())) { sent(true) } else send("resend", mapOf("email" to email.trim())) { sent(false) }
                     }()
                     link("Back") { go(SignInStep.SIGN_IN) }()
@@ -177,12 +181,12 @@ fun SignInForm(acts: AccountActions, busy: Boolean, modifier: Modifier = Modifie
             }
         }
         if (step == SignInStep.SIGN_IN) {
-            val label = custom?.let { "Server: " + it.substringAfter("://") } ?: "Other server"
+            val label = custom?.let { "Server: " + AccountServer.shown(it) } ?: "Other server"
             @OptIn(ExperimentalLayoutApi::class)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(20.dp)) {
                 Text(label, color = c.textDim, style = MaterialTheme.typography.bodySmall,
                     modifier = Modifier.heightIn(min = 48.dp).wrapContentHeight(androidx.compose.ui.Alignment.CenterVertically).clickable {
-                        server = custom?.removePrefix("https://").orEmpty(); go(SignInStep.SERVER)
+                        server = custom?.let { HomeServer.nameOf(it) ?: it.removePrefix("https://") }.orEmpty(); go(SignInStep.SERVER)
                     })
                 // Streaming on the same network needs no account.
                 if (nearby != null) Text("Computers nearby", color = c.textDim, style = MaterialTheme.typography.bodySmall,

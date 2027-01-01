@@ -8,6 +8,7 @@ publish = false
 [dependencies]
 secpar-client = { path = "../crates/secpar-client" }
 secpar-network = { path = "../crates/secpar-network", features = ["mdns"] }
+secpar-home = { path = "../crates/secpar-home" }
 secpar-stream = { path = "../crates/secpar-stream" }
 secpar-cam264 = { path = "../crates/secpar-cam264" }
 secpar-update = { path = "../crates/secpar-update" }
