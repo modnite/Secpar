@@ -140,7 +140,7 @@ impl Relay {
         if !matches!(path, "phone" | "turn") {
             return Err("Unsupported relay operation".into());
         }
-        let mut url = url::Url::parse(&self.url).map_err(|_| "Invalid relay address")?;
+        let mut url = url::Url::parse(secpar_network::server::relay_now(&self.url)).map_err(|_| "Invalid relay address")?;
         if url.scheme() != "wss"
             || url.host_str().is_none()
             || !url.username().is_empty()

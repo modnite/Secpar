@@ -16,10 +16,14 @@ data class RelayInfo(val url: String, val pc: String, val dev: String, val ticke
     /** `wss://…/v1/phone?…` signed for `tsS`. */
     fun phoneUrl(tsS: Long, path: String = "phone"): String {
         val sig = hex(hmac(ticket, "phone:$pc:$dev:$tsS"))
-        return "${url.trimEnd('/')}/v1/$path?pc=${enc(pc)}&dev=${enc(dev)}&ts=$tsS&sig=$sig"
+        return "${relayNow(url)}/v1/$path?pc=${enc(pc)}&dev=${enc(dev)}&ts=$tsS&sig=$sig"
     }
 
     companion object {
+        /** The relay of the project Secpar started from. Computers met their owner's devices there up to 4.4.4. */
+        private const val OLD = "wss://pcr-rendezvous.sadikhossain747.workers.dev"
+        /** Computers have been on Secpar's own relay with the same key all along, so a saved ticket works there. */
+        fun relayNow(url: String) = url.trimEnd('/').let { if (it == OLD) "wss://relay.secpar.win" else it }
         fun hmac(key: ByteArray, msg: String): ByteArray =
             Mac.getInstance("HmacSHA256").apply { init(SecretKeySpec(key, "HmacSHA256")) }.doFinal(msg.toByteArray())
         fun hex(b: ByteArray) = b.joinToString("") { "%02x".format(it) }

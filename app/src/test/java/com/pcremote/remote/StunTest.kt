@@ -82,6 +82,7 @@ class StunTest {
         // Same construction as cloud/rendezvous/test/auth.test.ts: ticket = HMAC(relayKey, "ticket:pc:dev")
         val key = ByteArray(32) { it.toByte() }
         val ticket = RelayInfo.hmac(key, "ticket:PC1:dev9")
+        assertTrue(RelayInfo("wss://pcr-rendezvous.sadikhossain747.workers.dev", "PC1", "dev9", ticket).phoneUrl(1700000000).startsWith("wss://relay.secpar.win/v1/phone?pc=PC1&"))
         val url = RelayInfo("wss://w.example", "PC1", "dev9", ticket).phoneUrl(1700000000)
         val sig = RelayInfo.hex(RelayInfo.hmac(ticket, "phone:PC1:dev9:1700000000"))
         assertEquals("wss://w.example/v1/phone?pc=PC1&dev=dev9&ts=1700000000&sig=$sig", url)

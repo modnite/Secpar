@@ -30,6 +30,10 @@ The PRS stream always tries direct UDP first: candidates plus punching. It falls
 - All signatures cover a Unix-seconds timestamp `ts`, which must be within ±600 s of the Worker's clock.
 - Hex encodes HMACs; base64url without padding encodes keys and tickets.
 
+Secpar's relay is `relay.secpar.win`. Up to 4.4.4 the owner's devices met their computers on the original
+PC Remote relay instead. Hosts were connected to both with the same key, so newer apps use a ticket saved for
+the old one on Secpar's. Hosts set up before 4.5.0 stay on both until older apps are gone.
+
 ### Agent message (host → phone, after `welcome`, only when a Worker URL is configured)
 ```json
 {"t":"remote","url":"wss://pcr-rendezvous.example.workers.dev","dev":"<deviceId>","ticket":"<base64url>"}
