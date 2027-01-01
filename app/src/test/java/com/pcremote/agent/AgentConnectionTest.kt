@@ -52,6 +52,7 @@ private class FakeWs(
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class AgentConnectionTest {
+    @org.junit.Before fun setUp() = Met.forgetAll()
     private val pc = PcInfo("id", "PC")
     private val fp = "a".repeat(64)
 
@@ -298,12 +299,12 @@ class AgentConnectionTest {
         c.close()
     }
 
-    @Test fun `the relay waits until every direct address has answered`() = runTest {
+    @Test fun `the relay gives direct addresses a second`() = runTest {
         val f = FakeWs(mapOf("h1" to "slow", "@relay" to "ok"), server)
         val c = conn(f, listOf("h1", "@relay"))
         c.hello("good", "Pixel")
         assertEquals(AgentState.Online(pc, setOf("input")), c.state.value)
-        assertTrue("the relay opened after ${testScheduler.currentTime} ms", testScheduler.currentTime >= 2_000)
+        assertTrue("the relay opened after ${testScheduler.currentTime} ms", testScheduler.currentTime in 900L..1_200L)
         assertEquals("@relay", c.connectedHost)
         c.close()
     }

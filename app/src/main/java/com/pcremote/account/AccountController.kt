@@ -134,7 +134,9 @@ class AccountController(
             val known = saved?.let { s -> withContext(io) { store.owned(s) }.map {
                 OwnedComputer(it.computerId, it.pc.name, "", it.pc.fingerprint, linked = true, online = true)
             } } ?: emptyList()
-            mutable.value = AccountUi(ready = true, user = saved?.user, loading = saved != null, computers = known)
+            val friends = saved?.let { s -> withContext(io) { store.friends(s) } } ?: KnownFriends()
+            mutable.value = AccountUi(ready = true, user = saved?.user, loading = saved != null, computers = known,
+                friends = friends.friends, friendComputers = friends.computers)
             changes.value++
             refresh()
         }
@@ -274,6 +276,7 @@ class AccountController(
         stopPreviews()
         session = null; api = null; again = null; refreshFailed = false; refreshAgain = false
         Avatars.clear()
+        com.pcremote.agent.Met.forgetAll()
         mutable.value = AccountUi(ready = true, busy = true)
         changes.value++
         scope.launch {
@@ -329,6 +332,8 @@ class AccountController(
                     user = me?.takeIf { it.id == state.value.user?.id } ?: state.value.user,
                     friends = friends ?: state.value.friends, blocked = blocked ?: state.value.blocked,
                     requests = requests ?: state.value.requests, friendComputers = shared ?: state.value.friendComputers)
+                withContext(io) { store.saveFriends(saved, state.value.friends, state.value.friendComputers) }
+                if (epoch != generation) return@launch
                 if (removed) changes.value++
                 if (shared != null) syncPreviews(service, shared)
                 Avatars.fetchMissing(scope, service)
@@ -437,6 +442,16 @@ class AccountController(
                 else { com.pcremote.guest.GuestSessions.find(route)?.conn?.close(); com.pcremote.guest.GuestSessions.remove(route) }
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
+                // The service is down. A computer this device was on before lets it in without it.
+                val grant = if (e is AccountException && e.down && current()) GuestGrant.withoutAccounts(computer.id) else null
+                if (grant != null) try {
+                    cancelable = false
+                    phase(GuestPhase.OPENING)
+                    val route = open(grant.first, computer, grant.second, "met-${computer.id}")
+                    if (current()) onReady(route)
+                    else { com.pcremote.guest.GuestSessions.find(route)?.conn?.close(); com.pcremote.guest.GuestSessions.remove(route) }
+                    return@launch
+                } catch (e: CancellationException) { throw e } catch (e: Exception) { failure = message(e); return@launch }
                 failure = if (e is AccountException && e.kind == AccountError.INPUT_NOT_ALLOWED) FriendsConnect.viewOnly(computer.ownerHandle) else message(e)
                 if (e is AccountException && e.kind == AccountError.SIGN_IN_REQUIRED && current()) { failure = null; expired() }
             } finally {

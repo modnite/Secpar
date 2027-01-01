@@ -189,3 +189,22 @@ async fn a_room_opens_only_with_its_key_and_only_for_sealed_connections() {
     send(&mut s, json!({"t":"nearby","device":"Stranger"})).await.unwrap();
     assert_eq!(next(&mut s).await.unwrap()["code"], "not_nearby");
 }
+
+/// The same hosts for the Android client's tests (`RealHostTest`): where they are goes into the file
+/// that `SECPAR_REAL_HOST` names, and they stay until it is gone.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn hosts_for_the_android_client() {
+    let file = std::env::var("SECPAR_REAL_HOST").unwrap();
+    let all = ["seal", "intro"];
+    let (a, b, old, other) = (host(21, &all).await, host(22, &all).await, host(23, &[]).await, host(24, &all).await);
+    let outside = a.agent.listen_outside("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    a.agent.set_ways(vec![outside.addr.to_string()]);
+    let (url, seen) = relay(b.agent.clone(), false).await;
+    let (old_url, _) = relay(old.agent.clone(), true).await;
+    let (wrong_url, _) = relay(other.agent.clone(), false).await;
+    let about = |h: &Made| json!({"id":h.id,"port":h.agent.addr.port(),"pin":h.pin.iter().map(|b| format!("{b:02x}")).collect::<String>()});
+    std::fs::write(&file, json!({"a":about(&a),"b":about(&b),"old":about(&old),"relay":url,"old_relay":old_url,"wrong_relay":wrong_url}).to_string()).unwrap();
+    while std::path::Path::new(&file).exists() { tokio::time::sleep(Duration::from_millis(200)).await }
+    assert!(!holds(&seen, "token") && !holds(&seen, "Phone"), "the meeting point read a message");
+}

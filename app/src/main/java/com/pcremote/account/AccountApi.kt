@@ -57,7 +57,9 @@ internal fun transportAllows(url: String): Boolean {
 enum class AccountError { NETWORK, INVALID_RESPONSE, INVALID_ARGUMENT, SIGN_IN_REQUIRED, EXPIRED, PENDING, SLOW_DOWN, UNAVAILABLE, RATE_LIMITED, REQUEST_FAILED,
     FRIEND_UNAVAILABLE, REQUEST_GONE, BAD_NAME, INPUT_NOT_ALLOWED, REQUEST_ANSWERED,
     HOST_NOT_SHARING, GRANT_NOT_AVAILABLE, ACCESS_ENDED }
-open class AccountException(val kind: AccountError, detail: String? = null) : Exception(detail ?: when (kind) {
+open class AccountException(val kind: AccountError, detail: String? = null,
+    /** The service itself can't be used right now, whatever was asked. */
+    val down: Boolean = kind == AccountError.NETWORK) : Exception(detail ?: when (kind) {
     AccountError.NETWORK -> "Can't reach Secpar"
     AccountError.INVALID_RESPONSE -> "Unexpected account response."
     AccountError.INVALID_ARGUMENT -> "Invalid account request."
@@ -145,6 +147,7 @@ data class AccountUser(val id: String, val handle: String, val visible: Boolean 
     /** The version of their profile photo, or null for the initial. */
     val avatar: String? = null)
 /** [input] is "view" or "full" and [connect] is "ask" or "always": what this friend may do on the computers you host. */
+@kotlinx.serialization.Serializable
 data class Friend(val id: String, val handle: String, val state: String, val requester: String,
     val input: String = "view", val connect: String = "ask",
     /** Keyboard and mouse are set apart. An older service sends only [input], which then decides both. */
@@ -169,6 +172,7 @@ data class OwnedComputer(val id: String, val name: String, val platform: String,
     /** Who is using it now, as its host reported. An older service leaves this out. */
     val viewers: List<String> = emptyList())
 /** A computer of an accepted friend that is online and lets friends connect. */
+@kotlinx.serialization.Serializable
 data class FriendComputer(val id: String, val name: String, val platform: String, val owner: String, val ownerHandle: String,
     /** What the owner lets this account do there. An older service leaves these out. */
     val connect: String = "ask", val keyboard: Boolean = false, val mouse: Boolean = false,
@@ -189,6 +193,15 @@ class GuestGrant(val grant: String, val expiresAt: Long, val pc: String, val rel
     /** TURN for when the two networks cannot reach each other; null when the account has none. */
     val turn: com.pcremote.remote.TurnServer? = null) {
     override fun toString() = "GuestGrant(redacted)"
+
+    companion object {
+        /** For a computer this device was on before, which decides by what it last heard of its friends. With what it allowed then. */
+        fun withoutAccounts(computer: String): Pair<GuestGrant, Set<String>>? {
+            val (pin, met) = com.pcremote.agent.Met.withoutAccounts(computer) ?: return null
+            val friend = met.friend ?: return null
+            return GuestGrant("", 0, met.pc, friend.relay, pin) to friend.permissions
+        }
+    }
 }
 sealed interface SignInPoll {
     class Authorized(val token: String) : SignInPoll {
@@ -685,7 +698,7 @@ class AccountApi(sessionToken: String? = null, private val transport: AccountTra
                     code == "pairing_request_unavailable" || code == "pairing_result_unavailable" || code == "computer_not_found" -> AccountError.UNAVAILABLE
                     response.status == 429 -> AccountError.RATE_LIMITED
                     else -> AccountError.REQUEST_FAILED
-                })
+                }, down = response.status >= 500)
             }
             data
         } catch (e: CancellationException) { throw e }

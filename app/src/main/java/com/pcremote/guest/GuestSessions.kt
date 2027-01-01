@@ -4,8 +4,11 @@ import com.pcremote.account.GuestGrant
 import com.pcremote.agent.AgentConnection
 import com.pcremote.agent.AgentState
 import com.pcremote.agent.PairedPc
+import com.pcremote.agent.Met
 import com.pcremote.agent.RELAY_HOST
+import com.pcremote.agent.RoutingWs
 import com.pcremote.agent.RelayWs
+import com.pcremote.agent.farHosts
 import com.pcremote.agent.Ws
 import com.pcremote.agent.WsFactory
 import com.pcremote.agent.WsListener
@@ -30,11 +33,6 @@ object GuestSessions {
     fun allows(route: String, permission: String) = links[route]?.permissions?.contains(permission) == true
 }
 
-/** Opens the relay socket with normal certificate checking. The host, port and fingerprint of a paired PC do not apply. */
-class GuestWs(private val url: String) : WsFactory {
-    override fun open(host: String, port: Int, fingerprint: String, listener: WsListener): Ws = RelayWs.openUrl(url, listener)
-}
-
 class GuestException(message: String) : Exception(message)
 
 object GuestConnector {
@@ -44,9 +42,13 @@ object GuestConnector {
      * [GuestException] with a plain message when the relay or the host refuses.
      */
     suspend fun open(scope: CoroutineScope, grant: GuestGrant, computerName: String, ownerHandle: String,
-        permissions: Set<String>, routeId: String, computerId: String? = null, factory: (String) -> WsFactory = ::GuestWs): String {
+        permissions: Set<String>, routeId: String, computerId: String? = null, factory: (String) -> WsFactory = { url -> RoutingWs(grant.pc, { RelayWs.openUrl(url, it) }) }): String {
         val url = GuestRelay.socketUrl(grant.relay, grant.pc) ?: throw GuestException("Unexpected answer from Secpar.")
-        val conn = AgentConnection(listOf(RELAY_HOST), 0, "", scope, factory(url))
+        // The certificate comes from the account, so whoever passes the connection along can't read it.
+        val fp = grant.fingerprint.orEmpty()
+        // A preview may do less than a connection, so it says nothing about one.
+        if (computerId != null && grant.grant.isNotEmpty() && permissions.any { it != "view" }) Met.ledTo(fp, grant.pc, Met.Friend(computerId, grant.relay, permissions))
+        val conn = AgentConnection(listOf(RELAY_HOST), 0, fp, scope, factory(url), own = false, far = { if (fp.isBlank()) emptyList() else farHosts(fp) })
         try { conn.guest(grant.grant) } catch (e: Throwable) { conn.close(); throw e }
         val online = conn.state.value as? AgentState.Online
         if (online == null) {
