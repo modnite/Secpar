@@ -714,7 +714,7 @@ impl Panel {
                         }
                     }
                     Source::Pair(pairing) => Connected::pair_lan_first(pairing, &device).await,
-                    Source::Guest(grant) => Connected::guest(&grant.relay, &grant.pc, &grant.grant, &grant.name, &crate::device_name()).await,
+                    Source::Guest(grant) => Connected::guest(&grant.relay, &grant.pc, grant.pin, &grant.grant, &grant.name, &crate::device_name()).await,
                 };
                 match connected {
                     Ok(connected) => {

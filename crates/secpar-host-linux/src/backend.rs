@@ -546,7 +546,7 @@ impl Handlers for Backend {
         Box::pin(async move { pc })
     }
     fn caps(&self) -> Vec<String> {
-        let mut caps: Vec<String> = ["stream", "input", "clip", "media", "files", "fsbrowse", "fsbatch", "power", "pathprobe", "relaypaths", "ipv6", "liverate", "latecand", "camspare", "roam"].map(String::from).to_vec();
+        let mut caps: Vec<String> = ["stream", "input", "clip", "media", "files", "fsbrowse", "fsbatch", "power", "pathprobe", "relaypaths", "ipv6", "liverate", "latecand", "seal", "intro", "camspare", "roam"].map(String::from).to_vec();
         if crate::uinput::pen_fits() {
             caps.push("pen".into());
         }

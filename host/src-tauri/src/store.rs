@@ -300,6 +300,10 @@ impl Store {
     }
 
     /// Ok(device) for a live token, else the protocol error code.
+    pub fn has(&self, device: &str) -> bool {
+        self.data.devices.iter().any(|d| d.id == device && !d.revoked && (d.account_owner.is_none() || d.account_owner == self.account_owner))
+    }
+
     pub fn auth(&self, token: &str) -> Result<DeviceId, &'static str> {
         let h = token_hash(token);
         match self.data.devices.iter().find(|d| d.token_sha256 == h) {

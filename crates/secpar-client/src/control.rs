@@ -10,22 +10,68 @@ use serde_json::{json, Value};
 use std::{
     collections::HashMap,
     net::SocketAddr,
+    pin::Pin,
     sync::{Arc, Mutex, OnceLock},
+    task::{Context, Poll},
     time::Duration,
 };
-use tokio::net::TcpStream;
-use tokio_rustls::rustls::{
-    self,
-    client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
-    pki_types::{CertificateDer, ServerName, UnixTime},
-    DigitallySignedStruct, SignatureScheme,
+use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    net::TcpStream,
 };
+use secpar_network::seal;
+use tokio_rustls::rustls;
 use tokio_tungstenite::{
     tungstenite::{protocol::WebSocketConfig, Message},
     MaybeTlsStream, WebSocketStream,
 };
 
-pub type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+pub type Socket = WebSocketStream<Io>;
+
+/// What a control connection runs over: straight to the other end, or sealed to the computer
+/// through whoever passes it along (`secpar_network::seal`).
+pub struct Io {
+    over: Over,
+    /// The computer's certificate, once it is a computer that says where it can be found.
+    who: Option<[u8; 32]>,
+}
+enum Over {
+    Straight(Box<MaybeTlsStream<TcpStream>>),
+    Sealed(Box<tokio_rustls::client::TlsStream<tokio::io::DuplexStream>>),
+}
+impl From<MaybeTlsStream<TcpStream>> for Io {
+    fn from(s: MaybeTlsStream<TcpStream>) -> Self {
+        Io { over: Over::Straight(Box::new(s)), who: None }
+    }
+}
+impl AsyncRead for Io {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        match &mut self.get_mut().over {
+            Over::Straight(s) => Pin::new(s).poll_read(cx, buf),
+            Over::Sealed(s) => Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+impl AsyncWrite for Io {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        match &mut self.get_mut().over {
+            Over::Straight(s) => Pin::new(s).poll_write(cx, buf),
+            Over::Sealed(s) => Pin::new(s).poll_write(cx, buf),
+        }
+    }
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match &mut self.get_mut().over {
+            Over::Straight(s) => Pin::new(s).poll_flush(cx),
+            Over::Sealed(s) => Pin::new(s).poll_flush(cx),
+        }
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match &mut self.get_mut().over {
+            Over::Straight(s) => Pin::new(s).poll_shutdown(cx),
+            Over::Sealed(s) => Pin::new(s).poll_shutdown(cx),
+        }
+    }
+}
 
 // These contain credentials. Callers must use an OS credential store, not ordinary UI persistence.
 #[derive(Clone, Serialize, Deserialize)]
@@ -58,12 +104,15 @@ pub struct Connected {
     pub back: Option<FriendBack>,
     /// The host's network cards, for waking it later. Empty for a friend's computer.
     pub macs: Vec<String>,
+    /// Another computer passes this connection along. Fine for everything but large files.
+    pub introduced: bool,
 }
 
 /// What a friend's app needs to come back to its stream without asking the owner again.
 #[derive(Clone)]
 pub struct FriendBack {
     relay: String,
+    pin: Option<[u8; 32]>,
     pc: String,
     word: String,
     name: String,
@@ -119,61 +168,6 @@ impl Relay {
             .append_pair("ts", &now.to_string())
             .append_pair("sig", &sig);
         Ok(url.to_string())
-    }
-}
-
-#[derive(Debug)]
-struct Pinned {
-    fingerprint: [u8; 32],
-    provider: Arc<rustls::crypto::CryptoProvider>,
-}
-impl ServerCertVerifier for Pinned {
-    fn verify_server_cert(
-        &self,
-        end: &CertificateDer<'_>,
-        _: &[CertificateDer<'_>],
-        _: &ServerName<'_>,
-        _: &[u8],
-        _: UnixTime,
-    ) -> Result<ServerCertVerified, rustls::Error> {
-        let hash = ring::digest::digest(&ring::digest::SHA256, end.as_ref());
-        if hash.as_ref() != self.fingerprint {
-            return Err(rustls::Error::General(
-                "Host certificate changed".into(),
-            ));
-        }
-        Ok(ServerCertVerified::assertion())
-    }
-    fn verify_tls12_signature(
-        &self,
-        m: &[u8],
-        c: &CertificateDer<'_>,
-        s: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(
-            m,
-            c,
-            s,
-            &self.provider.signature_verification_algorithms,
-        )
-    }
-    fn verify_tls13_signature(
-        &self,
-        m: &[u8],
-        c: &CertificateDer<'_>,
-        s: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(
-            m,
-            c,
-            s,
-            &self.provider.signature_verification_algorithms,
-        )
-    }
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.provider
-            .signature_verification_algorithms
-            .supported_schemes()
     }
 }
 
@@ -261,20 +255,7 @@ fn why(error: &str) -> &'static str {
 /// TCP, TLS and the WebSocket upgrade. `tcp` limits the first, `total` all three.
 async fn open_with(url: &str, pin: Option<[u8; 32]>, tcp: Duration, total: Duration, probe: Option<&Probe>) -> Result<Socket, String> {
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let tls_config = pin.map(|fingerprint| {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        Arc::new(
-            rustls::ClientConfig::builder_with_provider(provider.clone())
-                .with_safe_default_protocol_versions()
-                .expect("TLS versions")
-                .dangerous()
-                .with_custom_certificate_verifier(Arc::new(Pinned {
-                    fingerprint,
-                    provider,
-                }))
-                .with_no_client_auth(),
-        )
-    });
+    let tls_config = pin.map(secpar_network::seal::client);
     let config = WebSocketConfig::default()
         .max_message_size(Some(1024 * 1024))
         .max_frame_size(Some(1024 * 1024));
@@ -317,7 +298,7 @@ async fn open_with(url: &str, pin: Option<[u8; 32]>, tcp: Duration, total: Durat
                     p.step("tls", "ok", t1);
                 }
                 let t2 = std::time::Instant::now();
-                let ws = tokio_tungstenite::client_async_with_config(url, MaybeTlsStream::Rustls(tls), Some(config)).await;
+                let ws = tokio_tungstenite::client_async_with_config(url, Io::from(MaybeTlsStream::Rustls(tls)), Some(config)).await;
                 if let Some(p) = probe {
                     p.step("ws_upgrade", if ws.is_ok() { "ok" } else { "failed" }, t2);
                 }
@@ -326,7 +307,10 @@ async fn open_with(url: &str, pin: Option<[u8; 32]>, tcp: Duration, total: Durat
             // The relay: TLS with the usual roots, together with the upgrade.
             None => {
                 let t1 = std::time::Instant::now();
-                let ws = tokio_tungstenite::client_async_tls_with_config(url, stream, Some(config), None).await;
+                let ws = match by_usual_roots(&parsed, stream).await {
+                    Ok(io) => tokio_tungstenite::client_async_with_config(url, io, Some(config)).await.map_err(|_| ()),
+                    Err(()) => Err(()),
+                };
                 if let Some(p) = probe {
                     p.step("tls_ws", if ws.is_ok() { "ok" } else { "failed" }, t1);
                 }
@@ -338,17 +322,162 @@ async fn open_with(url: &str, pin: Option<[u8; 32]>, tcp: Duration, total: Durat
         .await
         .map_err(|_| "Connection timed out")?
 }
+/// TLS with the usual roots, or none for `ws://` (a self-hosted server on the local network).
+async fn by_usual_roots(url: &url::Url, stream: TcpStream) -> Result<Io, ()> {
+    if url.scheme() == "ws" {
+        return Ok(MaybeTlsStream::Plain(stream).into());
+    }
+    static USUAL: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    let config = USUAL.get_or_init(|| {
+        let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+        Arc::new(rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth())
+    });
+    let name = rustls::pki_types::ServerName::try_from(url.host_str().unwrap_or_default().trim_matches(|c| c == '[' || c == ']').to_string()).map_err(|_| ())?;
+    let tls = tokio_rustls::TlsConnector::from(config.clone()).connect(name, stream).await.map_err(|_| ())?;
+    Ok(MaybeTlsStream::Rustls(tls).into())
+}
+/// Why a sealed connection did not come about.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Unsealed {
+    /// The host answered, and does not know sealed connections (before 4.5).
+    OldHost,
+    /// Whoever passes the connection along closed it, with this code (4404: the host is offline).
+    Closed(u16),
+    Failed(String),
+}
+
+/// A sealed connection to the computer with this certificate, over a connection somebody else
+/// passes along. `outer` is used up either way.
+pub(crate) async fn seal_over(outer: Socket, pin: [u8; 32], limit: Duration) -> Result<Socket, Unsealed> {
+    let (tls, mut from_tls, mut to_tls) = seal::pipe();
+    let (answered, answer) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let (mut out, mut inc) = outer.split();
+        let first = async {
+            let ask = seal::ask(&mut from_tls).await.ok_or(Unsealed::Closed(0))?;
+            out.send(Message::text(ask)).await.map_err(|_| Unsealed::Closed(0))?;
+            loop {
+                match inc.next().await {
+                    Some(Ok(Message::Text(t))) => {
+                        let v: Value = serde_json::from_str(&t).unwrap_or_default();
+                        let bytes = v["seal"].as_str().filter(|_| v["t"] == "welcome").and_then(seal::first_bytes);
+                        return bytes.ok_or(Unsealed::OldHost);
+                    }
+                    Some(Ok(Message::Close(f))) => return Err(Unsealed::Closed(f.map_or(0, |f| f.code.into()))),
+                    Some(Ok(_)) => {}
+                    _ => return Err(Unsealed::Closed(0)),
+                }
+            }
+        };
+        match first.await {
+            Ok(bytes) => {
+                if answered.send(None).is_err() || !seal::give(&mut to_tls, &bytes).await {
+                    return;
+                }
+            }
+            Err(e) => {
+                let _ = answered.send(Some(e));
+                return;
+            }
+        }
+        let sending = async {
+            while let Some(b) = seal::take(&mut from_tls, seal::CHUNK).await {
+                if out.send(Message::binary(b)).await.is_err() {
+                    return;
+                }
+            }
+            let _ = out.close().await;
+        };
+        let receiving = async {
+            while let Some(Ok(m)) = inc.next().await {
+                match m {
+                    Message::Binary(b) if !seal::give(&mut to_tls, &b).await => return,
+                    Message::Close(_) => return,
+                    _ => {}
+                }
+            }
+        };
+        tokio::select! { _ = sending => {}, _ = receiving => {} }
+    });
+    let name = rustls::pki_types::ServerName::try_from("host").expect("a name");
+    let work = async {
+        let connector = tokio_rustls::TlsConnector::from(seal::client(pin));
+        let mut shaking = std::pin::pin!(connector.connect(name, tls));
+        let mut answer = std::pin::pin!(answer);
+        let early = tokio::select! {
+            tls = &mut shaking => Some(tls),
+            a = &mut answer => match a { Ok(Some(why)) => return Err(why), _ => None },
+        };
+        let tls = match early { Some(tls) => tls, None => shaking.await };
+        tls.map_err(|e| Unsealed::Failed(if e.to_string().contains(seal::CHANGED) { seal::CHANGED } else { "Could not establish a secure connection" }.into()))
+    };
+    let tls = tokio::time::timeout(limit, work).await.map_err(|_| Unsealed::Failed("Connection timed out".into()))??;
+    let config = WebSocketConfig::default().max_message_size(Some(1024 * 1024)).max_frame_size(Some(1024 * 1024));
+    Ok(WebSocketStream::from_raw_socket(Io { over: Over::Sealed(Box::new(tls)), who: None }, tokio_tungstenite::tungstenite::protocol::Role::Client, Some(config)).await)
+}
+/// A connection through the meeting point: sealed to the computer with this certificate, unless
+/// its host is too old for that. One that took a sealed connection once never gets an open one.
+async fn passed_along(url: &str, pin: [u8; 32], limit: Duration, probe: Option<&Probe>) -> Result<Socket, String> {
+    let open = || open_with(url, None, limit, limit, probe);
+    let outer = open().await?;
+    let known = crate::met::get(&pin).sealed;
+    if known == Some(false) {
+        return Ok(outer);
+    }
+    let started = std::time::Instant::now();
+    let sealed = seal_over(outer, pin, limit).await;
+    if let Some(p) = probe {
+        p.step("seal", match &sealed { Ok(_) => "ok", Err(Unsealed::OldHost) => "old_host", Err(Unsealed::Closed(_)) => "closed", Err(Unsealed::Failed(e)) => why(e) }, started);
+    }
+    match sealed {
+        Ok(s) => Ok(s),
+        Err(Unsealed::OldHost) if known.is_none() => open().await,
+        Err(Unsealed::OldHost) => Err("The computer refused a sealed connection".into()),
+        Err(Unsealed::Closed(4401)) => Err("The relay refused the connection".into()),
+        Err(Unsealed::Closed(_)) => Err("Connection closed".into()),
+        Err(Unsealed::Failed(e)) => Err(e),
+    }
+}
 pub async fn send(socket: &mut Socket, value: Value) -> Result<(), String> {
     socket
         .send(Message::text(value.to_string()))
         .await
         .map_err(|_| "Connection closed".into())
 }
+/// Where the computer can be found is kept here and is nobody else's business.
+fn about_ways(socket: &Socket, v: &Value) -> bool {
+    socket.get_ref().who.is_some_and(|fp| crate::met::heard(&fp, v))
+}
+/// After `welcome`: learns how to find the computer without the meeting point next time.
+async fn greet(socket: &mut Socket, fp: [u8; 32], pc: &str, own: bool, caps: &[String]) {
+    let say = crate::met::greet(&fp, pc, own, caps, now_s());
+    if say.is_empty() {
+        return;
+    }
+    socket.get_mut().who = Some(fp);
+    for m in say {
+        // A connection that broke already is noticed by whoever reads it.
+        let _ = socket.feed(Message::text(m.to_string())).await;
+    }
+    let _ = socket.flush().await;
+}
+/// A computer can be reached somewhere new: that is worth trying before the meeting point.
+pub(crate) fn ways_changed(fp: &[u8; 32]) {
+    if let Ok(mut map) = remembered().lock() {
+        if map.get(fp) == Some(&Remembered::Relay) {
+            map.remove(fp);
+            save_routes(&map);
+        }
+    }
+}
 pub async fn next(socket: &mut Socket) -> Result<Value, String> {
     loop {
         match socket.next().await {
             Some(Ok(Message::Text(t))) => {
-                return serde_json::from_str(&t).map_err(|_| "Host sent an invalid response".into())
+                let v: Value = serde_json::from_str(&t).map_err(|_| "Host sent an invalid response")?;
+                if !about_ways(socket, &v) {
+                    return Ok(v);
+                }
             }
             Some(Ok(Message::Ping(p))) => socket
                 .send(Message::Pong(p))
@@ -369,9 +498,10 @@ pub async fn next_incoming(socket: &mut Socket) -> Result<Incoming, String> {
     loop {
         match socket.next().await {
             Some(Ok(Message::Text(t))) => {
-                return serde_json::from_str(&t)
-                    .map(Incoming::Text)
-                    .map_err(|_| "Host sent an invalid response".into())
+                let v: Value = serde_json::from_str(&t).map_err(|_| "Host sent an invalid response")?;
+                if !about_ways(socket, &v) {
+                    return Ok(Incoming::Text(v));
+                }
             }
             Some(Ok(Message::Binary(b))) => return Ok(Incoming::Binary(b.to_vec())),
             Some(Ok(Message::Ping(p))) => socket
@@ -428,10 +558,10 @@ fn routes_file() -> Option<std::path::PathBuf> {
     // Only when an app switched the log on, so tests never touch a user's files.
     connlog::enabled().then(|| connlog::state_dir().map(|d| d.join("routes.json"))).flatten()
 }
-fn hex32(b: &[u8; 32]) -> String {
+pub(crate) fn hex32(b: &[u8; 32]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
-fn unhex32(s: &str) -> Option<[u8; 32]> {
+pub(crate) fn unhex32(s: &str) -> Option<[u8; 32]> {
     if s.len() != 64 {
         return None;
     }
@@ -513,25 +643,51 @@ fn locality(host: &str) -> u8 {
     }
 }
 
-/// One way to reach a computer. `direct` is the LAN address, None for the relay.
+/// One way to reach a computer. `direct` is the LAN address, None for every other way.
 #[derive(Clone)]
 struct Route {
     url: String,
     direct: Option<String>,
+    far: Far,
+}
+/// Beyond the local network.
+#[derive(Clone, PartialEq, Debug)]
+enum Far {
+    /// Our meeting point, and every route with `direct`.
+    Relay,
+    /// Straight to the address the computer said it can be reached at.
+    Known,
+    /// Passed along by the computer with this certificate.
+    Introduced([u8; 32]),
 }
 impl Route {
     fn label(&self) -> String {
-        self.direct.clone().unwrap_or_else(|| "relay".into())
+        self.direct.clone().unwrap_or_else(|| self.far_name().into())
+    }
+    fn far_name(&self) -> &'static str {
+        match self.far {
+            Far::Relay => "relay",
+            Far::Known => "known",
+            Far::Introduced(_) => "introduced",
+        }
     }
     async fn open(&self, pin: [u8; 32], t: &Timing, probe: &Probe) -> Result<Socket, String> {
-        match self.direct {
-            Some(_) => open_with(&self.url, Some(pin), t.direct_tcp, t.direct_open, Some(probe)).await,
-            None => open_with(&self.url, None, t.relay_open, t.relay_open, Some(probe)).await,
+        match (&self.direct, &self.far) {
+            (Some(_), _) | (_, Far::Known) => open_with(&self.url, Some(pin), t.direct_tcp, t.direct_open, Some(probe)).await,
+            (None, Far::Relay) => passed_along(&self.url, pin, t.relay_open, Some(probe)).await,
+            // Never open: an introducer is only a go-between.
+            (None, Far::Introduced(by)) => {
+                let outer = open_with(&self.url, Some(*by), t.direct_tcp, t.direct_open, Some(probe)).await?;
+                seal_over(outer, pin, t.direct_open).await.map_err(|e| match e {
+                    Unsealed::Failed(e) => e,
+                    _ => "Connection closed".into(),
+                })
+            }
         }
     }
     /// What the connection log calls this route: `lan4:.131`, `ll6:1` or `relay`.
     fn kind(&self) -> String {
-        self.direct.as_deref().map_or_else(|| "relay".into(), connlog::addr)
+        self.direct.as_deref().map_or_else(|| self.far_name().into(), connlog::addr)
     }
     /// A host that answers and says no is final on a LAN address. Through the relay it may only
     /// be that the computer is offline, so another route can still work.
@@ -568,12 +724,39 @@ fn schedule(
     let mut routes = vec![];
     let mut starts = vec![];
     for (k, (host, url)) in urls.into_iter().enumerate() {
-        routes.push(Route { url, direct: Some(host) });
+        routes.push(Route { url, direct: Some(host), far: Far::Relay });
         starts.push(head + t.start_offset(k));
     }
     if let Some(url) = relay {
-        routes.push(Route { url, direct: None });
+        routes.push(Route { url, direct: None, far: Far::Relay });
         starts.push(if relay_first { Duration::ZERO } else { t.relay_delay });
+    }
+    (routes, starts)
+}
+
+/// Adds what this device remembers of the computer: the addresses it gave and the computers that
+/// can introduce it. All of them start at once; the relay keeps its start time.
+fn schedule_known(mut urls: Vec<(String, String)>, relay: Option<String>, pc: &str, pin: [u8; 32], t: &Timing) -> (Vec<Route>, Vec<Duration>) {
+    let met = crate::met::get(&pin);
+    let mut far = vec![];
+    for at in met.at.iter().filter_map(|a| a.parse::<SocketAddr>().ok()) {
+        let url = format!("wss://{at}/v1");
+        if secpar_network::public::is_public(at.ip()) {
+            far.push((Route { url, direct: None, far: Far::Known }, Duration::ZERO));
+        } else if !urls.iter().any(|(_, u)| *u == url) {
+            urls.push((at.ip().to_string(), url));
+        }
+    }
+    for by in crate::met::introducers(&pin) {
+        let room = Relay { url: format!("wss://{}", by.at), dev: by.room.dev, ticket: by.room.key };
+        if let Ok(url) = room.signed_url(pc, now_s(), "phone") {
+            far.push((Route { url, direct: None, far: Far::Introduced(by.fingerprint) }, t.introduced_after));
+        }
+    }
+    let (mut routes, mut starts) = schedule(urls, relay, pin, false, t);
+    for (route, start) in far {
+        routes.push(route);
+        starts.push(start);
     }
     (routes, starts)
 }
@@ -715,7 +898,7 @@ impl Connected {
             token: paired.token,
             relay: paired.remote,
         };
-        Ok(Self { socket: paired.ws, computer, direct_host, caps: vec![], route_log: trace, relay_learned: false, back: None, macs: paired.macs })
+        Ok(Self { socket: paired.ws, computer, direct_host, caps: vec![], route_log: trace, relay_learned: false, back: None, macs: paired.macs, introduced: false })
     }
     pub async fn reconnect(computer: Computer, device: &str) -> Result<Self, String> {
         Self::reconnect_with(computer, device, &Timing::default()).await
@@ -725,7 +908,7 @@ impl Connected {
             Some(r) => Some(r.signed_url(&computer.id, now_s(), "phone")?),
             None => None,
         };
-        let (routes, starts) = schedule(direct_urls(&computer.hosts, computer.port), relay, computer.fingerprint, false, t);
+        let (routes, starts) = schedule_known(direct_urls(&computer.hosts, computer.port), relay, &computer.id, computer.fingerprint, t);
         if routes.is_empty() {
             return Err("Computer is offline".into());
         }
@@ -799,7 +982,7 @@ impl Connected {
             }
         })
         .await;
-        let (i, (socket, caps, relay, macs)) = match won {
+        let (i, (mut socket, caps, relay, macs)) = match won {
             Ok(w) => w,
             Err(e) => {
                 log.note("welcome", "failed", log.began().elapsed().as_millis() as u64);
@@ -807,14 +990,21 @@ impl Connected {
             }
         };
         log.note("welcome", &routes[i].kind(), log.began().elapsed().as_millis() as u64);
+        crate::met::welcomed(&computer.fingerprint, &caps);
         let direct_host = routes[i].direct.clone();
-        remember(computer.fingerprint, direct_host.clone().map_or(Remembered::Relay, Remembered::Direct));
+        match &direct_host {
+            Some(host) => remember(computer.fingerprint, Remembered::Direct(host.clone())),
+            None if routes[i].far == Far::Relay => remember(computer.fingerprint, Remembered::Relay),
+            None => ways_changed(&computer.fingerprint),
+        }
+        greet(&mut socket, computer.fingerprint, &computer.id, true, &caps).await;
+        let introduced = matches!(routes[i].far, Far::Introduced(_));
         let relay_learned = relay.is_some();
         if relay_learned {
             log.note("relay", "learned", log.began().elapsed().as_millis() as u64);
             computer.relay = relay;
         }
-        Ok(Self { socket, computer, direct_host, caps, route_log: trace, relay_learned, back: None, macs })
+        Ok(Self { socket, computer, direct_host, caps, route_log: trace, relay_learned, back: None, macs, introduced })
     }
 }
 
@@ -884,26 +1074,70 @@ impl Connected {
     /// public service, so its certificate is checked normally and nothing is pinned. A friend has
     /// no relay ticket, so the returned computer has no TURN route of its own.
     /// `device` names this device to the host, which shows it beside the friend's name.
-    pub async fn guest(relay: &str, pc: &str, grant: &str, fallback_name: &str, device: &str) -> Result<Self, String> {
+    /// `pin` is the computer's certificate as the account service knows it: with it, the relay only
+    /// passes along what it can't read.
+    pub async fn guest(relay: &str, pc: &str, pin: Option<[u8; 32]>, grant: &str, fallback_name: &str, device: &str) -> Result<Self, String> {
+        let (ws, introduced) = Self::guest_socket(relay, pc, pin).await?;
+        let c = Self::guest_over(ws, pc, grant, "", fallback_name, device).await?;
+        Ok(c.through(relay, pin, introduced).await)
+    }
+    /// Opens the way that answers first. Nothing is said on it yet, so the grant is never spent
+    /// on one that loses. The flag: another computer passes it along.
+    async fn guest_socket(relay: &str, pc: &str, pin: Option<[u8; 32]>) -> Result<(Socket, bool), String> {
         let url = guest_url(relay, pc)?;
         let t = Timing::default();
-        let ws = open_with(&url, None, t.relay_open, t.relay_open, None)
-            .await
-            .map_err(|_| "Could not reach the computer through the relay".to_string())?;
-        Self::guest_over(ws, pc, grant, "", fallback_name, device).await.map(|c| c.through(relay))
+        let plain = |e: String| match e.as_str() {
+            "Connection closed" => "The computer is offline or stopped sharing".into(),
+            "The relay refused the connection" => e,
+            _ => "Could not reach the computer through the relay".to_string(),
+        };
+        let Some(pin) = pin else {
+            return open_with(&url, None, t.relay_open, t.relay_open, None).await.map(|s| (s, false)).map_err(plain);
+        };
+        let (routes, mut starts) = schedule_known(vec![], Some(url), pc, pin, &t);
+        // Nothing else to try: the relay goes at once, as it always did.
+        if routes.len() == 1 {
+            starts[0] = Duration::ZERO;
+        }
+        let log = connlog::Conn::new(pc);
+        // The relay knows best why it did not work: the others say nothing more than that.
+        let said = Mutex::new(None);
+        let (won, _) = route::race(routes.iter().map(Route::label).collect(), starts, |i| {
+            let (route, t, said) = (&routes[i], &t, &said);
+            let probe = Probe { log: log.clone(), route: route.kind() };
+            async move {
+                match route.open(pin, t, &probe).await {
+                    Ok(s) => Attempt::Done(s),
+                    Err(e) => {
+                        if route.far == Far::Relay {
+                            *said.lock().unwrap() = Some(e.clone());
+                        }
+                        Attempt::Retry(e)
+                    }
+                }
+            }
+        })
+        .await;
+        let (i, socket) = won.map_err(|e| plain(said.lock().unwrap().take().unwrap_or(e)))?;
+        if routes[i].far == Far::Relay { remember(pin, Remembered::Relay) } else { ways_changed(&pin) }
+        Ok((socket, matches!(routes[i].far, Far::Introduced(_))))
     }
     /// Back to a friend's computer that kept the stream. The grant was used up by the first connection.
     async fn friend_back(f: FriendBack) -> Result<Self, String> {
-        let url = guest_url(&f.relay, &f.pc)?;
-        let t = Timing::default();
-        let ws = open_with(&url, None, t.relay_open, t.relay_open, None)
-            .await
-            .map_err(|_| "Could not reach the computer through the relay".to_string())?;
-        Self::guest_over(ws, &f.pc, "", &f.word, &f.name, &f.device).await.map(|c| c.through(&f.relay))
+        let (ws, introduced) = Self::guest_socket(&f.relay, &f.pc, f.pin).await?;
+        let c = Self::guest_over(ws, &f.pc, "", &f.word, &f.name, &f.device).await?;
+        Ok(c.through(&f.relay, f.pin, introduced).await)
     }
-    fn through(mut self, relay: &str) -> Self {
+    async fn through(mut self, relay: &str, pin: Option<[u8; 32]>, introduced: bool) -> Self {
+        self.introduced = introduced;
         if let Some(back) = &mut self.back {
             back.relay = relay.into();
+            back.pin = pin;
+        }
+        if let Some(pin) = pin {
+            crate::met::welcomed(&pin, &self.caps);
+            self.computer.fingerprint = pin;
+            greet(&mut self.socket, pin, &self.computer.id, false, &self.caps).await;
         }
         self
     }
@@ -968,12 +1202,14 @@ impl Connected {
             relay_learned: false,
             back: welcome["back"].as_str().filter(|w| !w.is_empty() && w.len() <= 100).map(|word| FriendBack {
                 relay: String::new(),
+                pin: None,
                 pc: pc.into(),
                 word: word.into(),
                 name: fallback_name.into(),
                 device: device.into(),
             }),
             macs: Vec::new(),
+            introduced: false,
         })
     }
 }
@@ -1197,7 +1433,7 @@ mod tests {
     #[tokio::test]
     async fn a_friend_comes_back_with_the_word_and_no_grant() {
         let (url, server) = guest_server(vec![json!({"t":"welcome","v":1,"pc":{"id":"pc1","name":"Friend PC"},"caps":["stream"],"back":"word"})]).await;
-        let c = Connected::guest_over(open(&url, None).await.unwrap(), "pc1", "g", "", "Fallback", "Laptop").await.unwrap().through("https://relay.example.com");
+        let c = Connected::guest_over(open(&url, None).await.unwrap(), "pc1", "g", "", "Fallback", "Laptop").await.unwrap().through("https://relay.example.com", None, false).await;
         server.await.unwrap();
         let back = c.back.unwrap();
         assert_eq!((back.relay.as_str(), back.word.as_str(), back.name.as_str()), ("https://relay.example.com", "word", "Fallback"));
@@ -1221,7 +1457,7 @@ mod tests {
     }
     #[tokio::test]
     async fn guest_to_a_bad_relay_never_opens_a_socket() {
-        let e = Connected::guest("http://relay.example.com", "pc1", "g", "F", "Laptop").await.err().unwrap();
+        let e = Connected::guest("http://relay.example.com", "pc1", None, "g", "F", "Laptop").await.err().unwrap();
         assert_eq!(e, "The computer gave an invalid relay address");
     }
 }
@@ -1319,3 +1555,7 @@ mod self_hosted_relay_tests {
         assert!(guest_url("http://8.8.8.8", "pc1").is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "seal_tests.rs"]
+mod seal_tests;

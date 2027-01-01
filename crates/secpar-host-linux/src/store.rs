@@ -419,6 +419,9 @@ impl PairingStore for Store {
         let owner = Some((owner, request));
         self.add_device_owned(name,owner).map_err(|_| "internal")
     }
+    fn has(&self, device: &str) -> bool {
+        self.data.devices.iter().any(|d| d.id == device && !d.revoked && (d.account_owner.is_none() || d.account_owner == self.account_owner))
+    }
     fn auth(&self, token: &str) -> Result<String, &'static str> {
         let h = hash(token);
         match self.data.devices.iter().find(|d| d.token_sha256 == h) {

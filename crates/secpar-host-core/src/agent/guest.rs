@@ -70,6 +70,11 @@ impl GuestAdmission {
         })
     }
 
+    /// Whether this account is a friend, as far as this computer last heard.
+    pub async fn is_friend(&self, guest: &str) -> bool {
+        self.account.last_friends().await.is_some_and(|f| f.policy(guest).is_some())
+    }
+
     /// One token admits one session. Call after the busy checks, right before registering.
     pub fn consume(&self, pass: &Pass) -> Result<(), &'static str> {
         self.replay.claim(&pass.grant, now())
@@ -354,6 +359,8 @@ pub fn verdict(m: &ClientMsg, gate: &Gate) -> Verdict {
         DevStop { .. } => Allow,
         // Changing files on the host: owner devices only. No friend grant carries it yet.
         FsMkdir { .. } | FsRename { .. } | FsMove { .. } | FsDelete { .. } => Deny,
+        // Answered before the session (agent/session.rs).
+        WaysSub | IntroRoom { .. } | IntroWait { .. } => Deny,
         // Owner only, whatever the grant says.
         Pair { .. } | Hello { .. } | Guest { .. } | Nearby { .. } | NearbyAnswer { .. } | MediaSub { .. }
         | MediaCmd { .. } | Power { .. } | Net | Unlock { .. } => Deny,
@@ -375,7 +382,7 @@ pub fn out_allowed(m: &ServerMsg, gate: &Gate) -> bool {
         FileReady { .. } | FileDone { .. } | FileError { .. } | FileOffer { .. } | FileEnd { .. } => gate.has("files"),
         Rumble { .. } => gate.has("gamepad"),
         DevReady { kind, .. } | DevKey { kind } => gate.has(device_permission(kind)),
-        ServerMsg::DevStop { .. } => true,
+        ServerMsg::DevStop { .. } | Ways { .. } | IntroRoom { .. } => true,
         StreamReady { .. } | StreamError { .. } | StreamDisplays { .. } | CursorShape { .. } | StreamCand { .. } => {
             gate.view()
         }
@@ -401,6 +408,10 @@ pub(crate) fn caps(all: &[String], gate: &Gate) -> Vec<String> {
             c if c.starts_with("pad.") => gate.has("gamepad"),
             "thumb" => gate.view(),
             // Path-test probes: part of streaming, so with view.
+            // How the connection is carried, whatever the grant says.
+            "seal" => true,
+            // A card preview is over in a moment and changes nothing.
+            "intro" => !gate.is_preview(),
             "pathprobe" | "relaypaths" | "ipv6" | "liverate" | "latecand" => gate.view(),
             // A change of networks needs a control connection that can come back.
             "roam" => gate.view() && gate.return_word().is_some(),

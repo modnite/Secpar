@@ -1,8 +1,10 @@
 //! One phone connection: TLS → WebSocket `/v1` (or a relayed connection) → pair|hello → message loop.
 
 use super::guest::{self, Filtered, Link, OwnerWatch};
-use super::{Bin, Ctx, Event, Out, Outbox, Session, MAX_FRAME};
+use super::{intro, rooms, Bin, Ctx, Event, Out, Outbox, Session, MAX_FRAME};
 use crate::proto::{ClientMsg, ServerMsg};
+use secpar_network::seal;
+use tokio_tungstenite::tungstenite::protocol::Role;
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use std::sync::Arc;
 use tokio::net::TcpStream;
@@ -71,15 +73,23 @@ fn ws_config() -> WebSocketConfig {
         .max_frame_size(Some(MAX_FRAME))
 }
 
-pub(crate) async fn run(tcp: TcpStream, acceptor: tokio_rustls::TlsAcceptor, ctx: Arc<Ctx>) {
+/// `place`: a connection from outside, which holds its place among the strangers until it has
+/// said who it is.
+pub(crate) async fn run(tcp: TcpStream, acceptor: tokio_rustls::TlsAcceptor, ctx: Arc<Ctx>, place: Option<tokio::sync::OwnedSemaphorePermit>) {
     // Only a device on this computer's own network may ask to be trusted without an account.
-    let local = tcp.peer_addr().is_ok_and(|a| same_network(a.ip()));
-    let Ok(Ok(tls)) = timeout(ctx.idle, acceptor.accept(tcp)).await else {
+    let local = place.is_none() && tcp.peer_addr().is_ok_and(|a| same_network(a.ip()));
+    let idle = if place.is_some() { ctx.idle.min(SEALED_HELLO) } else { ctx.idle };
+    let Ok(Ok(tls)) = timeout(idle, acceptor.accept(tcp)).await else {
         return;
     };
+    let mut visit = None;
     #[allow(clippy::result_large_err)] // signature fixed by tungstenite
     let only_v1 = |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
         if req.uri().path() == "/v1" {
+            return Ok(resp);
+        }
+        visit = rooms::visit(&ctx, req.uri().path(), req.uri().query().unwrap_or_default());
+        if visit.is_some() {
             Ok(resp)
         } else {
             let mut e = ErrorResponse::new(None);
@@ -88,7 +98,7 @@ pub(crate) async fn run(tcp: TcpStream, acceptor: tokio_rustls::TlsAcceptor, ctx
         }
     };
     let Ok(Ok(ws)) = timeout(
-        ctx.idle,
+        idle,
         tokio_tungstenite::accept_hdr_async_with_config(tls, only_v1, Some(ws_config())),
     )
     .await
@@ -97,10 +107,16 @@ pub(crate) async fn run(tcp: TcpStream, acceptor: tokio_rustls::TlsAcceptor, ctx
     };
     let (tx, rx) = ws.split();
     // a read error ends the connection like a close
-    let rx = rx
+    let mut rx = rx
         .take_while(|r| std::future::ready(r.is_ok()))
         .filter_map(|r| std::future::ready(r.ok()));
-    serve(rx, tx, ctx, local).await
+    if let Some(who) = visit {
+        drop(place);
+        return rooms::come_in(ctx, who, rx, tx).await;
+    }
+    let Some(first) = first_message(&mut rx, idle).await else { return };
+    drop(place);
+    serve_first(first, rx, tx, ctx, local).await
 }
 
 /// Private, link-local and loopback addresses: a direct connection from the same network.
@@ -115,17 +131,84 @@ pub(crate) fn same_network(ip: std::net::IpAddr) -> bool {
     }
 }
 
-/// The agent protocol over any connection; returns when it ends. `local`: a direct connection
-/// from the same network (never a relayed one).
-pub(crate) async fn serve(mut inc: impl Rx, mut ws: impl Tx, ctx: Arc<Ctx>, local: bool) {
-    let first = loop {
-        match next_frame(&mut inc, ctx.idle).await {
-            None => return,
-            Some(Frame::Text(t)) => break serde_json::from_str::<ClientMsg>(&t).ok(),
-            Some(Frame::Other) => continue,
-            Some(Frame::Bin(_)) => break None,
+/// The agent protocol over any connection; returns when it ends.
+#[cfg(test)]
+pub(crate) async fn serve(mut inc: impl Rx, ws: impl Tx, ctx: Arc<Ctx>, local: bool) {
+    let Some(first) = first_message(&mut inc, ctx.idle).await else { return };
+    serve_first(first, inc, ws, ctx, local).await
+}
+
+/// The first message, None inside when it isn't one. None when the connection ended before it.
+async fn first_message(inc: &mut impl Rx, idle: std::time::Duration) -> Option<Option<ClientMsg>> {
+    loop {
+        match next_frame(inc, idle).await? {
+            Frame::Text(t) => return Some(serde_json::from_str::<ClientMsg>(&t).ok()),
+            Frame::Other => continue,
+            Frame::Bin(_) => return Some(None),
+        }
+    }
+}
+
+/// How long a sealed connection may take until it says who it is.
+const SEALED_HELLO: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A connection somebody else passes along: sealed when the device asks for that.
+pub(crate) async fn relayed(mut inc: impl Rx, mut ws: impl Tx, ctx: Arc<Ctx>, sealed_only: bool) {
+    let Some(first) = first_message(&mut inc, ctx.idle).await else { return };
+    let (bytes, acceptor) = match (&first, &ctx.tls) {
+        (Some(ClientMsg::Guest { seal, .. }), Some(tls)) if !seal.is_empty() => (seal::first_bytes(seal), tls.clone()),
+        _ if sealed_only => return fail(&mut ws, "bad_request", "not a sealed connection").await,
+        _ => return serve_first(first, inc, ws, ctx, false).await,
+    };
+    let Some(bytes) = bytes else {
+        return fail(&mut ws, "bad_request", "not a sealed connection").await;
+    };
+    let (tls, mut from_tls, mut to_tls) = seal::pipe();
+    // Owns its ends of the pipe, so TLS hears when the relay's connection is over.
+    let carry = async move {
+        if !seal::give(&mut to_tls, &bytes).await {
+            return;
+        }
+        let Some(answer) = seal::answer(&mut from_tls).await else { return };
+        if ws.send(Message::text(answer)).await.is_err() {
+            return;
+        }
+        let sending = async {
+            while let Some(b) = seal::take(&mut from_tls, seal::CHUNK).await {
+                if ws.send(Message::binary(b)).await.is_err() {
+                    return;
+                }
+            }
+        };
+        let receiving = async {
+            while let Some(m) = inc.next().await {
+                match m {
+                    Message::Binary(b) if !seal::give(&mut to_tls, &b).await => return,
+                    Message::Close(_) => return,
+                    _ => {}
+                }
+            }
+        };
+        // Whatever the session still had to say goes out before the end.
+        tokio::select! { _ = sending => {}, _ = receiving => {} }
+    };
+    let session = async {
+        let start = async {
+            let tls = acceptor.accept(tls).await.ok()?;
+            let ws = tokio_tungstenite::WebSocketStream::from_raw_socket(tls, Role::Server, Some(ws_config())).await;
+            let (tx, rx) = ws.split();
+            let mut rx = rx.take_while(|r| std::future::ready(r.is_ok())).filter_map(|r| std::future::ready(r.ok()));
+            let first = first_message(&mut rx, SEALED_HELLO).await?;
+            Some((first, rx, tx))
+        };
+        if let Ok(Some((first, rx, tx))) = timeout(SEALED_HELLO, start).await {
+            serve_first(first, rx, tx, ctx.clone(), false).await;
         }
     };
+    tokio::join!(carry, session);
+}
+
+async fn serve_first(first: Option<ClientMsg>, mut inc: impl Rx, mut ws: impl Tx, ctx: Arc<Ctx>, local: bool) {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut guest: Option<(Arc<guest::GuestAdmission>, guest::Pass)> = None;
     let mut returned = None;
@@ -210,7 +293,7 @@ pub(crate) async fn serve(mut inc: impl Rx, mut ws: impl Tx, ctx: Arc<Ctx>, loca
                 Err(code) => return fail(&mut ws, code, "this device is not paired").await,
             }
         }
-        Some(ClientMsg::Guest { grant, device, keep, back }) => match admit_or_return(&ctx, &grant, &back, &device).await {
+        Some(ClientMsg::Guest { grant, device, keep, back, .. }) => match admit_or_return(&ctx, &grant, &back, &device).await {
             Ok((adm, pass, link)) => {
                 if link.is_some() {
                     guest::log(&ctx, &pass.guest, "connection is back");
@@ -274,6 +357,10 @@ pub(crate) async fn serve(mut inc: impl Rx, mut ws: impl Tx, ctx: Arc<Ctx>, loca
     let mut access = None;
     let mut access_tick = tokio::time::interval(std::time::Duration::from_secs(1));
     let owner = guest.as_ref().map(|(adm, _)| adm.clone());
+    // Introductions: who the device is in this computer's rooms, and whether it follows `ways`.
+    let known_as = guest.as_ref().map_or_else(|| device.clone(), |(_, pass)| format!("g_{}", pass.guest));
+    let introduces = gate.as_ref().is_none_or(|g| !g.is_preview());
+    let (mut ways, mut tells_ways) = (ctx.intro.ways.subscribe(), false);
     // Kept outside the loop: every other branch starts `next_frame` over, and its limit with it. A
     // friend who dropped without a close stayed connected for as long as the access tick ran.
     let mut heard = tokio::time::Instant::now();
@@ -317,6 +404,18 @@ pub(crate) async fn serve(mut inc: impl Rx, mut ws: impl Tx, ctx: Arc<Ctx>, loca
                             ctx.answer_nearby(&id, allow);
                             None
                         }
+                        Ok(ClientMsg::WaysSub) if introduces => {
+                            tells_ways = true;
+                            ways.mark_unchanged();
+                            Some(ServerMsg::Ways { at: intro::ways_for(&ways.borrow(), gate.is_some()) })
+                        }
+                        Ok(ClientMsg::IntroRoom { pc }) if introduces => ctx.room_for(&pc, &known_as),
+                        Ok(ClientMsg::IntroWait { pc, at, fp, dev, key }) if introduces => {
+                            let wait = intro::Wait { pc, at, fp, dev, key, by: known_as.clone(), seen: 0 };
+                            super::AgentHandle { addr: ([0, 0, 0, 0], 0).into(), ctx: ctx.clone() }.wait_at(wait, gate.is_some());
+                            None
+                        }
+                        Ok(ClientMsg::WaysSub | ClientMsg::IntroRoom { .. } | ClientMsg::IntroWait { .. }) => None,
                         Ok(m @ (ClientMsg::Pair { .. } | ClientMsg::Hello { .. } | ClientMsg::Nearby { .. } | ClientMsg::NearbyAnswer { .. })) => {
                             Some(ServerMsg::error("bad_request", "already authenticated", Some(m.t())))
                         }
@@ -331,6 +430,10 @@ pub(crate) async fn serve(mut inc: impl Rx, mut ws: impl Tx, ctx: Arc<Ctx>, loca
                     if !send(&mut ws, &r).await { break "write failed" }
                 }
             },
+            _ = ways.changed(), if tells_ways => {
+                let at = intro::ways_for(&ways.borrow_and_update(), gate.is_some());
+                if !send(&mut ws, &ServerMsg::Ways { at }).await { break "write failed" }
+            }
             Some(b) = bin_rx.recv() => match b {
                 Bin::Frame(b) => {
                     // A leading 0x02 is a thumbnail (view). Everything else is file data.
@@ -489,6 +592,7 @@ mod guest_tests {
         fn add_device(&mut self, _: &str) -> std::io::Result<(String, String)> { Err(std::io::Error::other("friends never pair")) }
         fn auth(&self, _: &str) -> Result<String, &'static str> { Err("unauthorized") }
         fn revoke(&mut self, _: &str) -> std::io::Result<()> { Ok(()) }
+        fn has(&self, _: &str) -> bool { true }
         fn ticket(&self, _: &str) -> [u8; 32] { [0; 32] }
     }
     struct Recorder(Arc<Mutex<Vec<&'static str>>>);
@@ -557,6 +661,8 @@ mod guest_tests {
         let ctx = Arc::new(Ctx {
             store: Arc::new(Mutex::new(Store)),
             relay_url: None,
+            tls: None,
+            intro: Default::default(),
             handlers: host.clone(),
             idle: Duration::from_secs(5),
             sessions: Mutex::default(),
@@ -1142,6 +1248,7 @@ mod nearby_tests {
             self.devices.iter().find(|(id, _)| format!("token-{id}") == token).map(|d| d.0.clone()).ok_or("unauthorized")
         }
         fn revoke(&mut self, _: &str) -> std::io::Result<()> { Ok(()) }
+        fn has(&self, _: &str) -> bool { true }
         fn ticket(&self, _: &str) -> [u8; 32] { [0; 32] }
         fn nearby_open(&self) -> bool { self.open }
         fn close_nearby(&mut self) { self.open = false; }
@@ -1164,6 +1271,8 @@ mod nearby_tests {
         let ctx = Arc::new(Ctx {
             store: store.clone(),
             relay_url: None,
+            tls: None,
+            intro: Default::default(),
             handlers: Arc::new(Host),
             idle: Duration::from_secs(5),
             sessions: Mutex::default(),

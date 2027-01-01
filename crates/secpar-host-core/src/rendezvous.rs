@@ -152,6 +152,19 @@ pub async fn connect(url: &str) -> Result<Ws, tungstenite::Error> {
     tokio::time::timeout(Duration::from_secs(20), connect_now(url)).await.map_err(late)?
 }
 
+/// A WebSocket to another computer's waiting room, at a known address and with its certificate.
+pub(crate) async fn connect_pinned(url: &str, at: std::net::SocketAddr, pin: [u8; 32]) -> Result<Ws, tungstenite::Error> {
+    let tcp = tokio::net::TcpStream::connect(at).await?;
+    let _ = tcp.set_nodelay(true);
+    let name = ServerName::try_from("host").expect("a name");
+    let tls = tokio_rustls::TlsConnector::from(secpar_network::seal::client(pin)).connect(name, tcp).await?;
+    Ok(tokio_tungstenite::client_async_with_config(url.into_client_request()?, Box::new(tls) as Box<dyn Io>, Some(ws_config())).await?.0)
+}
+
+fn ws_config() -> tungstenite::protocol::WebSocketConfig {
+    tungstenite::protocol::WebSocketConfig::default().max_message_size(Some(MAX_FRAME + 64)).max_frame_size(Some(MAX_FRAME + 64))
+}
+
 async fn connect_now(url: &str) -> Result<Ws, tungstenite::Error> {
     let req = url.into_client_request()?;
     let uri = req.uri();
@@ -172,10 +185,7 @@ async fn connect_now(url: &str) -> Result<Ws, tungstenite::Error> {
     } else {
         Box::new(tcp)
     };
-    let cfg = tungstenite::protocol::WebSocketConfig::default()
-        .max_message_size(Some(MAX_FRAME + 64))
-        .max_frame_size(Some(MAX_FRAME + 64));
-    Ok(tokio_tungstenite::client_async_with_config(req, io, Some(cfg)).await?.0)
+    Ok(tokio_tungstenite::client_async_with_config(req, io, Some(ws_config())).await?.0)
 }
 
 fn unix_now() -> u64 {

@@ -24,6 +24,7 @@ fn ms(n: u64) -> Duration {
 fn timing() -> Timing {
     Timing {
         stagger: ms(100),
+        introduced_after: Duration::ZERO,
         relay_delay: ms(500),
         direct_after_relay: ms(100),
         direct_tcp: ms(400),

@@ -28,6 +28,9 @@ const SLOWEST_BYTES_PER_SECOND: u64 = 128 << 10;
 /// connect meanwhile reach nobody.
 const PING_EVERY: Duration = Duration::from_secs(15);
 const SILENT_FOR: Duration = Duration::from_secs(40);
+/// Messages from one device that may wait for its session. A sealed connection splits a large
+/// message into 64 KB pieces; the bytes have their own limit.
+const WAITING_IN: usize = 512;
 /// Messages one device may have waiting; its session waits for a place.
 const WAITING: usize = 4;
 /// Up to this size a message goes before the other devices' file chunks and pictures.
@@ -192,13 +195,35 @@ impl Outgoing {
 /// the registration and aborts every child agent session, releasing its inputs.
 pub async fn serve<E>(
     agent: AgentHandle,
+    incoming: impl Stream<Item = Result<Message, E>> + Unpin,
+    writer: impl Sink<Message> + Unpin,
+    revoked: Vec<String>,
+) -> &'static str {
+    carry(agent, incoming, writer, revoked, false).await
+}
+
+/// The same at another computer that makes introductions: sealed connections only, and removed
+/// devices are none of its business.
+pub(crate) async fn serve_sealed<E>(
+    agent: AgentHandle,
+    incoming: impl Stream<Item = Result<Message, E>> + Unpin,
+    writer: impl Sink<Message> + Unpin,
+) -> &'static str {
+    carry(agent, incoming, writer, vec![], true).await
+}
+
+async fn carry<E>(
+    agent: AgentHandle,
     mut incoming: impl Stream<Item = Result<Message, E>> + Unpin,
     mut writer: impl Sink<Message> + Unpin,
     revoked: Vec<String>,
+    sealed_only: bool,
 ) -> &'static str {
     let (control, mut control_rx) = mpsc::channel(32);
-    agent.set_relay(Some(control.clone()));
-    let _registration = RelayRegistration(agent.clone());
+    let _registration = (!sealed_only).then(|| {
+        agent.set_relay(Some(control.clone()));
+        RelayRegistration(agent.clone())
+    });
     for device in revoked {
         if !write(&mut writer, revoke_envelope(&device)).await {
             return "a write failed or timed out";
@@ -236,7 +261,7 @@ pub async fn serve<E>(
                             out.first(close(cid));
                             continue;
                         }
-                        let (tx,mut rx) = mpsc::channel::<Queued>(8);
+                        let (tx,mut rx) = mpsc::channel::<Queued>(WAITING_IN);
                         generation = generation.wrapping_add(1);
                         let current = generation;
                         let (agent,out,budget) = (agent.clone(),out.clone(),output_budget.clone());
@@ -255,7 +280,7 @@ pub async fn serve<E>(
                                     Ok::<_,()>(out)
                                 }
                             }));
-                            agent.serve(input,output).await;
+                            agent.serve_relayed(input,output,sealed_only).await;
                             // Keep close behind the session's queued replies; a
                             // separate control queue could overtake an auth error.
                             let message = close(cid);
@@ -345,6 +370,7 @@ mod tests {
             }
             Ok(())
         }
+        fn has(&self, _: &str) -> bool { true }
         fn ticket(&self, _: &str) -> [u8; 32] {
             [0; 32]
         }
@@ -394,6 +420,8 @@ mod tests {
             ctx: Arc::new(Ctx {
                 store: Arc::new(Mutex::new(Store { revoked: false })),
                 relay_url: None,
+                tls: None,
+                intro: Default::default(),
                 handlers: Arc::new(Sessions(dropped.clone())),
                 idle: Duration::from_secs(60),
                 sessions: Mutex::default(),

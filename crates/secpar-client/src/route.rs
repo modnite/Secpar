@@ -16,6 +16,8 @@ pub struct Timing {
     /// The relay joins the race this long after the start, so it stays unused while a LAN
     /// address answers within this time.
     pub relay_delay: Duration,
+    /// When another computer is asked for an introduction. Files wait for the relay first.
+    pub introduced_after: Duration,
     /// Head start the relay gets when the last connection to this computer went through it.
     pub direct_after_relay: Duration,
     /// TCP connect to a LAN address. The operating system's own limit is 21 s on Windows.
@@ -36,6 +38,7 @@ impl Default for Timing {
         Self {
             stagger: Duration::from_millis(200),
             relay_delay: Duration::from_millis(1000),
+            introduced_after: Duration::ZERO,
             direct_after_relay: Duration::from_millis(300),
             direct_tcp: Duration::from_millis(2500),
             direct_open: Duration::from_secs(5),

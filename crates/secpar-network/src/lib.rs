@@ -1,4 +1,5 @@
 //! Platform-independent STUN discovery and TURN relay, shared by hosts and clients.
+pub mod public;
 pub mod iface;
 #[cfg(feature = "mdns")]
 pub mod lan;
@@ -19,6 +20,8 @@ pub mod wlan;
 pub mod yielding;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
+#[cfg(feature = "tls")]
+pub mod seal;
 pub mod relay_auth;
 pub mod relay_pick;
 pub mod relay_server;

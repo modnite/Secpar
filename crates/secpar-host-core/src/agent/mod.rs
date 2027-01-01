@@ -2,7 +2,9 @@
 
 mod session;
 pub mod guest;
+pub mod intro;
 pub mod relay;
+mod rooms;
 pub use guest::{GuestAdmission, Pass};
 pub use session::{Rx, Tx};
 
@@ -212,6 +214,8 @@ pub(crate) struct Ctx {
     pub store: Arc<Mutex<dyn PairingStore>>,
     pub relay_url: Option<String>,
     pub handlers: Arc<dyn Handlers>,
+    /// TLS with this host's certificate, for sealed connections through the relay.
+    pub tls: Option<tokio_rustls::TlsAcceptor>,
     pub idle: Duration,
     pub sessions: Mutex<HashMap<u64, (DeviceId, mpsc::UnboundedSender<Out>)>>,
     /// Sessions the device actually uses. Another computer of the owner keeps a session open
@@ -224,9 +228,21 @@ pub(crate) struct Ctx {
     pub guest: guest::GuestState,
     /// Devices nearby waiting for a yes: id → (name, where the answer goes).
     pub(crate) nearby: Mutex<HashMap<String, (String, tokio::sync::oneshot::Sender<bool>)>>,
+    pub(crate) intro: intro::Intro,
 }
 
 impl Ctx {
+    /// Whether a room's device is still one of the owner's, or a friend's.
+    pub(crate) async fn knows(&self, dev: &str) -> bool {
+        match dev.strip_prefix("g_") {
+            Some(guest) => match self.handlers.guests() {
+                Some(g) => g.is_friend(guest).await,
+                None => false,
+            },
+            None => self.store.lock().unwrap().has(dev),
+        }
+    }
+
     pub fn register(&self, dev: &DeviceId, tx: mpsc::UnboundedSender<Out>) -> u64 {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         self.sessions.lock().unwrap().insert(id, (dev.clone(), tx));
@@ -285,7 +301,8 @@ impl Ctx {
 
 /// Messages an app sends without anyone using this computer.
 fn is_background(m: &ClientMsg) -> bool {
-    matches!(m, ClientMsg::ThumbSub { .. } | ClientMsg::Net | ClientMsg::PadKind { .. } | ClientMsg::ClipSub { .. } | ClientMsg::NearbyAnswer { .. })
+    matches!(m, ClientMsg::ThumbSub { .. } | ClientMsg::Net | ClientMsg::PadKind { .. } | ClientMsg::ClipSub { .. } | ClientMsg::NearbyAnswer { .. }
+        | ClientMsg::WaysSub | ClientMsg::IntroRoom { .. } | ClientMsg::IntroWait { .. })
 }
 
 #[cfg(test)]
@@ -313,6 +330,7 @@ impl AgentHandle {
     /// or on its next connection.
     pub fn revoke(&self, device: &str) {
         let _ = self.ctx.store.lock().unwrap().revoke(device);
+        self.stop_waiting_for(device);
         if let Some(tx) = self.ctx.relay.lock().unwrap().as_ref() {
             let _ = tx.try_send(revoke_envelope(device));
         }
@@ -342,6 +360,16 @@ impl AgentHandle {
         }
     }
 
+    /// Takes connections from outside on `bind` as well. They never count as coming from this
+    /// computer's own network, whatever address the router shows.
+    pub async fn listen_outside(&self, bind: SocketAddr) -> std::io::Result<SocketAddr> {
+        let listener = tokio::net::TcpListener::bind(bind).await?;
+        let addr = listener.local_addr()?;
+        let Some(acceptor) = self.ctx.tls.clone() else { return Err(std::io::Error::other("no certificate")) };
+        tokio::spawn(accept(listener, acceptor, self.ctx.clone(), true));
+        Ok(addr)
+    }
+
     pub fn events(&self) -> broadcast::Receiver<Event> {
         self.ctx.events.subscribe()
     }
@@ -368,7 +396,11 @@ impl AgentHandle {
 
     /// Runs the agent protocol over a relayed connection, exactly as over a direct one.
     pub async fn serve(&self, rx: impl session::Rx, tx: impl session::Tx) {
-        session::serve(rx, tx, self.ctx.clone(), false).await
+        self.serve_relayed(rx, tx, false).await
+    }
+
+    pub(crate) async fn serve_relayed(&self, rx: impl session::Rx, tx: impl session::Tx, sealed_only: bool) {
+        session::relayed(rx, tx, self.ctx.clone(), sealed_only).await
     }
 
     /// Device ids with an open session (one entry per session).
@@ -428,6 +460,7 @@ impl Agent {
             store,
             relay_url,
             handlers,
+            tls: Some(acceptor.clone()),
             idle,
             sessions: Mutex::default(),
             in_use: Mutex::default(),
@@ -436,18 +469,32 @@ impl Agent {
             relay: Mutex::default(),
             guest: Default::default(),
             nearby: Mutex::default(),
+            intro: Default::default(),
         });
-        let c = ctx.clone();
-        tokio::spawn(async move {
-            loop {
-                let Ok((tcp, _)) = listener.accept().await else {
-                    continue;
-                };
-                let _ = tcp.set_nodelay(true);
-                tokio::spawn(session::run(tcp, acceptor.clone(), c.clone()));
-            }
-        });
+        tokio::spawn(accept(listener, acceptor, ctx.clone(), false));
         Ok(AgentHandle { addr, ctx })
+    }
+}
+
+/// Connections from outside that have not said who they are yet.
+const STRANGERS: usize = 24;
+
+async fn accept(listener: tokio::net::TcpListener, acceptor: tokio_rustls::TlsAcceptor, ctx: Arc<Ctx>, outside: bool) {
+    let strangers = Arc::new(tokio::sync::Semaphore::new(STRANGERS));
+    loop {
+        let Ok((tcp, _)) = listener.accept().await else {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            continue;
+        };
+        let _ = tcp.set_nodelay(true);
+        let place = if outside {
+            // Full: closed at once, so a flood can't pile up here.
+            let Ok(place) = strangers.clone().try_acquire_owned() else { continue };
+            Some(place)
+        } else {
+            None
+        };
+        tokio::spawn(session::run(tcp, acceptor.clone(), ctx.clone(), place));
     }
 }
 

@@ -62,6 +62,8 @@ pub trait PairingStore: Send {
     fn auth(&self, token: &str) -> Result<String, &'static str>;
     fn revoke(&mut self, device: &str) -> std::io::Result<()>;
     fn ticket(&self, device: &str) -> [u8; 32];
+    /// Whether this device is paired now.
+    fn has(&self, device: &str) -> bool;
     /// A paired device says its name when it connects. Stores replace only the generic name older
     /// Mac and Linux apps sent ("Secpar Desktop"), never a name the owner chose.
     fn adopt_name(&mut self, _device: &str, _name: &str) {}

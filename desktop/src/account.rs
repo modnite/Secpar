@@ -198,6 +198,8 @@ pub struct Grant {
     pub computer: String,
     pub relay: String,
     pub pc: String,
+    /// The computer's certificate, so the relay can't read or change what passes through it.
+    pub pin: Option<[u8; 32]>,
     pub grant: String,
     pub name: String,
     pub owner_handle: String,
@@ -1941,7 +1943,8 @@ impl Api {
         // Without a relay a friend behind a strict NAT gets no video at all, so a failed call here is
         // tried again and logged rather than quietly joining without one.
         let turn = self.guest_turn().await;
-        Ok(Grant { computer: computer.id.clone(), relay: relay.into(), pc: pc.into(), grant: grant.into(), name: computer.name.clone(), owner_handle: computer.owner_handle.clone(), permissions, turn })
+        let pin = value["host"]["fingerprint"].as_str().map(secpar_client::pairing::fingerprint).transpose().map_err(|_| bad())?;
+        Ok(Grant { computer: computer.id.clone(), relay: relay.into(), pc: pc.into(), pin, grant: grant.into(), name: computer.name.clone(), owner_handle: computer.owner_handle.clone(), permissions, turn })
     }
     /// Relay (TURN) credentials for joining a friend's computer: three tries, each failure logged.
     async fn guest_turn(&self) -> Option<secpar_client::session::GuestTurn> {

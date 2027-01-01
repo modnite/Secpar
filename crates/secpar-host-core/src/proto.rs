@@ -24,7 +24,8 @@ pub enum ClientMsg {
     /// `device`: the name of the device the friend connects from (4.3.2 apps; older send none).
     /// `keep`: the app can come back to a stream whose control connection dropped. `back`: it comes
     /// back now, with the word its `welcome` gave it (the grant was used up by then).
-    Guest { grant: String, #[serde(default)] device: String, #[serde(default)] keep: bool, #[serde(default)] back: String },
+    /// `seal`: not a friend yet, but the first bytes of a sealed connection (`secpar_network::seal`).
+    Guest { grant: String, #[serde(default)] device: String, #[serde(default)] keep: bool, #[serde(default)] back: String, #[serde(default, skip_serializing_if = "String::is_empty")] seal: String },
     /// A device on the same network, with no account, asks to be trusted. The first one in the
     /// minutes after the host is set up is; after that the host or a trusted device says yes.
     #[serde(rename = "nearby")]
@@ -32,6 +33,16 @@ pub enum ClientMsg {
     /// A trusted device's answer to `nearby.ask`.
     #[serde(rename = "nearby.answer")]
     NearbyAnswer { id: String, allow: bool },
+    /// Asks for `ways` now and whenever they change.
+    #[serde(rename = "ways.sub")]
+    WaysSub,
+    /// Asks this computer to introduce the sender to computer `pc`. Answered with `intro.room`.
+    #[serde(rename = "intro.room")]
+    IntroRoom { pc: String },
+    /// Tells this computer to wait for the sender at computer `pc`: its addresses, certificate, and
+    /// the room there (`intro.room`).
+    #[serde(rename = "intro.wait")]
+    IntroWait { pc: String, at: Vec<String>, fp: String, dev: String, key: String },
     #[serde(rename = "ping")]
     Ping,
     #[serde(rename = "mouse.move")]
@@ -254,6 +265,9 @@ impl ClientMsg {
             ClientMsg::Guest { .. } => "guest",
             ClientMsg::Nearby { .. } => "nearby",
             ClientMsg::NearbyAnswer { .. } => "nearby.answer",
+            ClientMsg::WaysSub => "ways.sub",
+            ClientMsg::IntroRoom { .. } => "intro.room",
+            ClientMsg::IntroWait { .. } => "intro.wait",
             ClientMsg::Ping => "ping",
             ClientMsg::MouseMove { .. } => "mouse.move",
             ClientMsg::MouseButton { .. } => "mouse.button",
@@ -322,6 +336,13 @@ pub enum ServerMsg {
     },
     #[serde(rename = "pong")]
     Pong,
+    /// Where this computer can be reached without help, `ip:port`, best first.
+    #[serde(rename = "ways")]
+    Ways { at: Vec<String> },
+    /// The room where this computer introduces the asking device to `pc`: who the device is here,
+    /// and the room's key.
+    #[serde(rename = "intro.room")]
+    IntroRoom { pc: String, dev: String, key: String },
     /// To a `nearby` device: the host is asking whether to let it in.
     #[serde(rename = "nearby.waiting")]
     NearbyWaiting,

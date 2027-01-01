@@ -135,6 +135,25 @@ pub struct Account {
     origin: String,
     /// Wakes the heartbeat when presence changes, so friends and the owner see it in seconds.
     changed: tokio::sync::Notify,
+    /// The owner's friends as the service last told them, for while it can't be reached.
+    friends: std::sync::Mutex<SeenFriends>,
+}
+/// How long the last known list of friends counts while the service can't be reached.
+const FRIENDS_COUNT_FOR: u64 = 7 * 24 * 3600;
+#[derive(Default)]
+struct SeenFriends {
+    file: Option<std::path::PathBuf>,
+    list: Option<FriendList>,
+}
+#[derive(Clone, Deserialize, Serialize)]
+struct FriendList {
+    /// The link it belongs to: another owner's friends never count.
+    computer: String,
+    at: u64,
+    rows: serde_json::Value,
+}
+fn seconds() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 impl Account {
     pub fn open(storage: Arc<dyn CredentialStorage>, fingerprint: &str) -> Result<Arc<Self>, String> {
@@ -165,7 +184,7 @@ impl Account {
             storage,
             fingerprint: fingerprint.into(),
             client,
-            origin: ORIGIN.into(), changed: Default::default(),
+            origin: ORIGIN.into(), changed: Default::default(), friends: Default::default(),
         }))
     }
     /// Call whenever the owner's friends setting or the relay address changes. Takes effect on
@@ -387,7 +406,7 @@ impl Account {
             storage: Arc::new(Nothing),
             fingerprint: "ab".repeat(32),
             client: Client::new(),
-            origin: origin.into(), changed: Default::default(),
+            origin: origin.into(), changed: Default::default(), friends: Default::default(),
         })
     }
     pub async fn computer(&self) -> Option<String> {
@@ -414,7 +433,36 @@ impl Account {
     pub async fn roster(&self) -> Result<crate::guest_policy::Roster, String> {
         let registration = self.inner.lock().await.registration.clone().ok_or("Host is not linked")?;
         let rows = self.request(&registration, Method::GET, "/v1/host/friends").await.map_err(|(_, note)| note)?;
-        crate::guest_policy::Roster::parse(&rows).map_err(Into::into)
+        let roster = crate::guest_policy::Roster::parse(&rows)?;
+        self.saw_friends(FriendList { computer: registration.computer, at: seconds(), rows });
+        Ok(roster)
+    }
+    /// Keeps the list of friends in `file` too, so it outlives a restart of this computer.
+    pub fn keep_friends(&self, file: std::path::PathBuf) {
+        let list = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok());
+        *self.friends.lock().unwrap() = SeenFriends { file: Some(file), list };
+    }
+    fn saw_friends(&self, list: FriendList) {
+        let mut seen = self.friends.lock().unwrap();
+        // Read every few seconds while a friend is connected, so an unchanged list is written hourly.
+        let fresh = seen.list.as_ref().is_some_and(|o| o.computer == list.computer && o.rows == list.rows && o.at + 3600 > list.at);
+        if let (false, Some(file)) = (fresh, &seen.file) {
+            let temp = file.with_extension("tmp");
+            if serde_json::to_vec(&list).is_ok_and(|b| std::fs::write(&temp, b).is_ok()) {
+                let _ = std::fs::rename(&temp, file);
+            }
+        }
+        // `at` of an unchanged list stays what the file says, or the hour would never be over.
+        if !fresh {
+            seen.list = Some(list);
+        }
+    }
+    /// The friends as last seen, unless that was too long ago or under another link.
+    pub async fn last_friends(&self) -> Option<crate::guest_policy::Roster> {
+        let computer = self.computer().await?;
+        let list = self.friends.lock().unwrap().list.clone()?;
+        (list.computer == computer && list.at <= seconds() + 600 && list.at + FRIENDS_COUNT_FOR > seconds())
+            .then(|| crate::guest_policy::Roster::parse(&list.rows).ok())?
     }
     /// Every friend of the owner and what each may do on this PC, for the host's own settings.
     pub async fn friend_rows(&self) -> Result<Vec<FriendRow>, String> {
@@ -596,7 +644,7 @@ mod tests {
     fn account(server: &MockServer, storage: Arc<Memory>) -> Account {
         // Each fixture must initialize TLS without depending on another test.
         let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
-        Account { inner: Mutex::new(Inner { registration: None, state: State::default(), presence: Presence::default() }), storage, fingerprint: registration().certificate_fp, client: Client::new(), origin: server.uri(), changed: Default::default() }
+        Account { inner: Mutex::new(Inner { registration: None, state: State::default(), presence: Presence::default() }), storage, fingerprint: registration().certificate_fp, client: Client::new(), origin: server.uri(), changed: Default::default(), friends: Default::default() }
     }
     #[tokio::test]
     async fn the_host_lists_friends_and_changes_one() {
