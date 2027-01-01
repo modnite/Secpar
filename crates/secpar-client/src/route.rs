@@ -50,6 +50,11 @@ impl Default for Timing {
 }
 
 impl Timing {
+    /// For copying files: a computer in between has only its own upload to lend, so it comes after
+    /// the relay.
+    pub fn files() -> Self {
+        Self { introduced_after: Duration::from_secs(3), ..Self::default() }
+    }
     /// When the `k`-th LAN address starts, counted from the first. The first few get the full
     /// stagger, because the likely candidates sit at the front. After that the pace doubles, so a
     /// long list of old addresses does not hold the last one back for seconds.

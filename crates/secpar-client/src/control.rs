@@ -1079,15 +1079,19 @@ impl Connected {
     /// `pin` is the computer's certificate as the account service knows it: with it, the relay only
     /// passes along what it can't read.
     pub async fn guest(relay: &str, pc: &str, pin: Option<[u8; 32]>, grant: &str, fallback_name: &str, device: &str) -> Result<Self, String> {
-        let (ws, introduced) = Self::guest_socket(relay, pc, pin).await?;
-        let c = Self::guest_over(ws, pc, grant, "", fallback_name, device).await?;
+        Self::guest_with(relay, pc, pin, grant, fallback_name, device, &Timing::default()).await
+    }
+    pub async fn guest_with(relay: &str, pc: &str, pin: Option<[u8; 32]>, grant: &str, fallback_name: &str, device: &str, t: &Timing) -> Result<Self, String> {
+        // Without a grant, the account service is down: what the computer gave this device before counts.
+        let pass = pin.filter(|_| grant.is_empty()).map(|pin| crate::met::get(&pin).pass).unwrap_or_default();
+        let (ws, introduced) = Self::guest_socket(relay, pc, pin, t).await?;
+        let c = Self::guest_over(ws, pc, grant, "", &pass, fallback_name, device).await?;
         Ok(c.through(relay, pin, introduced).await)
     }
     /// Opens the way that answers first. Nothing is said on it yet, so the grant is never spent
     /// on one that loses. The flag: another computer passes it along.
-    async fn guest_socket(relay: &str, pc: &str, pin: Option<[u8; 32]>) -> Result<(Socket, bool), String> {
+    async fn guest_socket(relay: &str, pc: &str, pin: Option<[u8; 32]>, t: &Timing) -> Result<(Socket, bool), String> {
         let url = guest_url(relay, pc)?;
-        let t = Timing::default();
         let plain = |e: String| match e.as_str() {
             "Connection closed" => "The computer is offline or stopped sharing".into(),
             "The relay refused the connection" => e,
@@ -1096,7 +1100,7 @@ impl Connected {
         let Some(pin) = pin else {
             return open_with(&url, None, t.relay_open, t.relay_open, None).await.map(|s| (s, false)).map_err(plain);
         };
-        let (routes, mut starts) = schedule_known(vec![], Some(url), pc, pin, &t);
+        let (routes, mut starts) = schedule_known(vec![], Some(url), pc, pin, t);
         // Nothing else to try: the relay goes at once, as it always did.
         if routes.len() == 1 {
             starts[0] = Duration::ZERO;
@@ -1105,7 +1109,7 @@ impl Connected {
         // The relay knows best why it did not work: the others say nothing more than that.
         let said = Mutex::new(None);
         let (won, _) = route::race(routes.iter().map(Route::label).collect(), starts, |i| {
-            let (route, t, said) = (&routes[i], &t, &said);
+            let (route, said) = (&routes[i], &said);
             let probe = Probe { log: log.clone(), route: route.kind() };
             async move {
                 match route.open(pin, t, &probe).await {
@@ -1126,8 +1130,8 @@ impl Connected {
     }
     /// Back to a friend's computer that kept the stream. The grant was used up by the first connection.
     async fn friend_back(f: FriendBack) -> Result<Self, String> {
-        let (ws, introduced) = Self::guest_socket(&f.relay, &f.pc, f.pin).await?;
-        let c = Self::guest_over(ws, &f.pc, "", &f.word, &f.name, &f.device).await?;
+        let (ws, introduced) = Self::guest_socket(&f.relay, &f.pc, f.pin, &Timing::default()).await?;
+        let c = Self::guest_over(ws, &f.pc, "", &f.word, "", &f.name, &f.device).await?;
         Ok(c.through(&f.relay, f.pin, introduced).await)
     }
     async fn through(mut self, relay: &str, pin: Option<[u8; 32]>, introduced: bool) -> Self {
@@ -1143,12 +1147,18 @@ impl Connected {
         }
         self
     }
-    async fn guest_over(mut ws: Socket, pc: &str, grant: &str, back: &str, fallback_name: &str, device: &str) -> Result<Self, String> {
-        if (grant.is_empty() && back.is_empty()) || grant.len() > 4096 {
+    async fn guest_over(mut ws: Socket, pc: &str, grant: &str, back: &str, pass: &str, fallback_name: &str, device: &str) -> Result<Self, String> {
+        if (grant.is_empty() && back.is_empty() && pass.is_empty()) || grant.len() > 4096 {
             return Err("The connection grant is invalid".into());
         }
-        send(&mut ws, json!({"t":"guest","grant":grant,"device":device,"keep":true,"back":back})).await?;
-        let welcome = tokio::time::timeout(Duration::from_secs(12), async {
+        let mut ask = json!({"t":"guest","grant":grant,"device":device,"keep":true,"back":back});
+        if grant.is_empty() && back.is_empty() {
+            ask["pass"] = pass.into();
+        }
+        send(&mut ws, ask).await?;
+        let begun = tokio::time::Instant::now();
+        let limit = Mutex::new(begun + Duration::from_secs(12));
+        let answer = async {
             loop {
                 match ws.next().await {
                     Some(Ok(Message::Text(t))) => {
@@ -1157,6 +1167,8 @@ impl Connected {
                         match v["t"].as_str() {
                             Some("welcome") => return Ok(v),
                             Some("error") => return Err(guest_error(&v)),
+                            // The owner is being asked, on that computer.
+                            Some("nearby.waiting") => *limit.lock().unwrap() = begun + Duration::from_secs(125),
                             _ => {}
                         }
                     }
@@ -1175,9 +1187,20 @@ impl Connected {
                     _ => return Err("The computer is offline or stopped sharing".into()),
                 }
             }
-        })
-        .await
-        .map_err(|_| "The computer did not answer".to_string())??;
+        };
+        let late = async {
+            loop {
+                let at = *limit.lock().unwrap();
+                if at <= tokio::time::Instant::now() {
+                    return;
+                }
+                tokio::time::sleep_until(at).await;
+            }
+        };
+        let welcome = tokio::select! {
+            answer = answer => answer?,
+            _ = late => return Err("The computer did not answer".into()),
+        };
         let name = welcome["pc"]["name"]
             .as_str()
             .map(|n| n.chars().filter(|c| !c.is_control()).take(80).collect::<String>())
@@ -1424,7 +1447,7 @@ mod tests {
     async fn guest_sends_the_grant_first_and_reads_the_welcome() {
         let (url, server) = guest_server(vec![json!({"t":"welcome","v":1,"pc":{"id":"pc1","name":"Friend PC"},"caps":["stream","input","pad"]})]).await;
         let ws = open(&url, None).await.unwrap();
-        let c = Connected::guest_over(ws, "pc1", "the-grant", "", "Fallback", "Laptop").await.unwrap();
+        let c = Connected::guest_over(ws, "pc1", "the-grant", "", "", "Fallback", "Laptop").await.unwrap();
         assert_eq!(server.await.unwrap(), json!({"t":"guest","grant":"the-grant","device":"Laptop","keep":true,"back":""}));
         assert!(c.back.is_none(), "an older host keeps nothing");
         assert_eq!(c.computer.name, "Friend PC");
@@ -1435,12 +1458,12 @@ mod tests {
     #[tokio::test]
     async fn a_friend_comes_back_with_the_word_and_no_grant() {
         let (url, server) = guest_server(vec![json!({"t":"welcome","v":1,"pc":{"id":"pc1","name":"Friend PC"},"caps":["stream"],"back":"word"})]).await;
-        let c = Connected::guest_over(open(&url, None).await.unwrap(), "pc1", "g", "", "Fallback", "Laptop").await.unwrap().through("https://relay.example.com", None, false).await;
+        let c = Connected::guest_over(open(&url, None).await.unwrap(), "pc1", "g", "", "", "Fallback", "Laptop").await.unwrap().through("https://relay.example.com", None, false).await;
         server.await.unwrap();
         let back = c.back.unwrap();
         assert_eq!((back.relay.as_str(), back.word.as_str(), back.name.as_str()), ("https://relay.example.com", "word", "Fallback"));
         let (url, server) = guest_server(vec![json!({"t":"error","code":"guest_refused","msg":"This session ended."})]).await;
-        let e = Connected::guest_over(open(&url, None).await.unwrap(), "pc1", "", &back.word, "Fallback", "Laptop").await.err().unwrap();
+        let e = Connected::guest_over(open(&url, None).await.unwrap(), "pc1", "", &back.word, "", "Fallback", "Laptop").await.err().unwrap();
         assert!(e.starts_with("Access was removed"), "the stream gives up at once on this: {e}");
         assert_eq!(server.await.unwrap(), json!({"t":"guest","grant":"","device":"Laptop","keep":true,"back":"word"}));
     }
@@ -1448,12 +1471,12 @@ mod tests {
     async fn guest_surfaces_a_host_refusal_and_skips_unrelated_frames() {
         let (url, server) = guest_server(vec![json!({"t":"pong"}), json!({"t":"error","code":"locked","msg":"Locked"})]).await;
         let ws = open(&url, None).await.unwrap();
-        let e = Connected::guest_over(ws, "pc1", "g", "", "Fallback", "Laptop").await.err().unwrap();
+        let e = Connected::guest_over(ws, "pc1", "g", "", "", "Fallback", "Laptop").await.err().unwrap();
         assert_eq!(e, "This computer is locked.");
         server.await.unwrap();
         let (url, server) = guest_server(vec![]).await;
         let ws = open(&url, None).await.unwrap();
-        let e = Connected::guest_over(ws, "pc1", &"x".repeat(4097), "", "Fallback", "Laptop").await.err().unwrap();
+        let e = Connected::guest_over(ws, "pc1", &"x".repeat(4097), "", "", "Fallback", "Laptop").await.err().unwrap();
         assert_eq!(e, "The connection grant is invalid");
         server.abort();
     }

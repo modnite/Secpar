@@ -2286,6 +2286,7 @@ dependencies = [
  "secpar-stream",
  "serde",
  "serde_json",
+ "socket2",
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite",
@@ -2329,6 +2330,7 @@ dependencies = [
 name = "secpar-network"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "get_if_addrs",
  "log",
  "mdns-sd",

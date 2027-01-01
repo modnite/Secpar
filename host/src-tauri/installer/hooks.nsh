@@ -98,14 +98,14 @@ FunctionEnd
   !endif
   ; Reuse an existing gamepad driver. Side-by-side setup never installs shared drivers.
 
-  ; Phones reach the agent on TCP 48999 (TLS, token-authenticated) and stream over UDP (48998 when free).
+  ; Phones reach the agent on TCP 48999, or 48997 from outside this network (TLS, token-authenticated) and stream over UDP (48998 when free).
   nsExec::Exec 'netsh advfirewall firewall delete rule name="${PCR_FW_RULE}"'
   !if "${PRODUCTNAME}" == "Secpar"
     StrCpy $2 "secpar-host-worker.exe"
   !else
     StrCpy $2 "secpar-desktop.exe"
   !endif
-  nsExec::Exec 'netsh advfirewall firewall add rule name="${PCR_FW_RULE}" dir=in action=allow protocol=TCP localport=48999 program="$INSTDIR\$2" profile=any'
+  nsExec::Exec 'netsh advfirewall firewall add rule name="${PCR_FW_RULE}" dir=in action=allow protocol=TCP localport=48997,48999 program="$INSTDIR\$2" profile=any'
   nsExec::Exec 'netsh advfirewall firewall add rule name="${PCR_FW_RULE}" dir=in action=allow protocol=UDP program="$INSTDIR\$2" profile=any'
 
   ; The service: starts at boot (before sign-in), restarts after a crash.

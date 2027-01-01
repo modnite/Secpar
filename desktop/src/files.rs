@@ -707,14 +707,14 @@ impl Panel {
                                 Ok(connected)
                             }
                             None => {
-                                let connected = Connected::reconnect(computer, &device).await;
+                                let connected = Connected::reconnect_with(computer, &device, &secpar_client::route::Timing::files()).await;
                                 if let Ok(c) = &connected { crate::account::save_learned(c); }
                                 connected
                             }
                         }
                     }
                     Source::Pair(pairing) => Connected::pair_lan_first(pairing, &device).await,
-                    Source::Guest(grant) => Connected::guest(&grant.relay, &grant.pc, grant.pin, &grant.grant, &grant.name, &crate::device_name()).await,
+                    Source::Guest(grant) => Connected::guest_with(&grant.relay, &grant.pc, grant.pin, &grant.grant, &grant.name, &crate::device_name(), &secpar_client::route::Timing::files()).await,
                 };
                 match connected {
                     Ok(connected) => {

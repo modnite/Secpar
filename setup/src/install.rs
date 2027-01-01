@@ -254,7 +254,7 @@ fn allow_through_firewall(worker: &str) -> &'static str {
         Err(err) => {
             crate::log(&format!("firewall interface refused ({err}); using netsh"));
             tool_raw("netsh.exe", &format!("advfirewall firewall delete rule name=\"{FIREWALL_RULE}\""));
-            tool_raw("netsh.exe", &format!("advfirewall firewall add rule name=\"{FIREWALL_RULE}\" dir=in action=allow protocol=TCP localport={PORT} program=\"{worker}\" profile=any"));
+            tool_raw("netsh.exe", &format!("advfirewall firewall add rule name=\"{FIREWALL_RULE}\" dir=in action=allow protocol=TCP localport=48997,{PORT} program=\"{worker}\" profile=any"));
             tool_raw("netsh.exe", &format!("advfirewall firewall add rule name=\"{FIREWALL_RULE}\" dir=in action=allow protocol=UDP program=\"{worker}\" profile=any"));
             "firewall rules (netsh)"
         }

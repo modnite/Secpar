@@ -59,7 +59,7 @@ pub struct Incoming {
 pub enum Answer { AllowConnection, DenyConnection, AcceptFriend, DeclineFriend }
 fn default_input() -> String { "view".into() }
 fn default_connect() -> String { "ask".into() }
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct Friend {
     pub id: String,
     pub handle: String,
@@ -111,6 +111,10 @@ pub fn friend_summary(friend: &Friend) -> String {
 struct Known {
     user: User,
     computers: Vec<OwnedComputer>,
+    #[serde(default)]
+    friends: Vec<Friend>,
+    #[serde(default)]
+    friend_computers: Vec<FriendComputer>,
 }
 fn known_path() -> Option<std::path::PathBuf> {
     crate::client_settings::path().map(|p| p.with_file_name("account-known.json"))
@@ -119,8 +123,8 @@ fn load_known() -> Option<Known> {
     serde_json::from_slice(&std::fs::read(known_path()?).ok()?).ok()
 }
 /// Saves the list when it changed since the last save; `last` holds what was written.
-fn save_known(user: &User, computers: &[OwnedComputer], last: &mut String) {
-    let Ok(text) = serde_json::to_string(&Known { user: user.clone(), computers: computers.to_vec() }) else { return };
+fn save_known(user: &User, computers: &[OwnedComputer], friends: &[Friend], shared: &[FriendComputer], last: &mut String) {
+    let Ok(text) = serde_json::to_string(&Known { user: user.clone(), computers: computers.to_vec(), friends: friends.to_vec(), friend_computers: shared.to_vec() }) else { return };
     if text == *last { return; }
     if let Some(path) = known_path() {
         if let Some(dir) = path.parent() { let _ = std::fs::create_dir_all(dir); }
@@ -128,6 +132,7 @@ fn save_known(user: &User, computers: &[OwnedComputer], last: &mut String) {
     }
 }
 fn forget_known() {
+    secpar_client::met::forget_all();
     if let Some(path) = known_path() { let _ = std::fs::remove_file(path); }
 }
 pub(crate) const UNREACHABLE: &str = "Can't reach the account service";
@@ -153,7 +158,7 @@ pub struct OwnedComputer {
     pub viewers: Vec<String>,
 }
 /// A computer of an accepted friend that is online and lets friends connect.
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct FriendComputer {
     pub id: String,
     pub name: String,
@@ -208,6 +213,13 @@ pub struct Grant {
     pub turn: Option<secpar_client::session::GuestTurn>,
 }
 impl Grant {
+    /// For a computer this device was on before, which decides by what it last heard of its friends.
+    fn without_accounts(computer: &FriendComputer) -> Option<Self> {
+        let (pin, met) = secpar_client::met::without_accounts(&computer.id)?;
+        let friend = met.friend?;
+        Some(Self { computer: computer.id.clone(), relay: friend.relay, pc: met.pc, pin: Some(pin), grant: String::new(), name: computer.name.clone(),
+            owner_handle: computer.owner_handle.clone(), permissions: friend.permissions, turn: None })
+    }
     pub fn allows(&self, permission: &str) -> bool { self.permissions.iter().any(|p| p == permission) }
 }
 /// How a request for a friend's computer is going.
@@ -1944,6 +1956,12 @@ impl Api {
         // tried again and logged rather than quietly joining without one.
         let turn = self.guest_turn().await;
         let pin = value["host"]["fingerprint"].as_str().map(secpar_client::pairing::fingerprint).transpose().map_err(|_| bad())?;
+        if let Some(pin) = pin {
+            // Not from a preview, which may do less than a connection.
+            if permissions.iter().any(|p| p != "view") {
+                secpar_client::met::led_to(&pin, pc, secpar_client::met::Friend { computer: computer.id.clone(), relay: relay.into(), permissions: permissions.clone() });
+            }
+        }
         Ok(Grant { computer: computer.id.clone(), relay: relay.into(), pc: pc.into(), pin, grant: grant.into(), name: computer.name.clone(), owner_handle: computer.owner_handle.clone(), permissions, turn })
     }
     /// Relay (TURN) credentials for joining a friend's computer: three tries, each failure logged.
@@ -2484,6 +2502,8 @@ pub fn start(ctx: eframe::egui::Context) -> (mpsc::Sender<Command>, mpsc::Receiv
             // The signed-in account, and the last account and computer list written to disk.
             let mut me: Option<User> = None;
             let mut known_saved = String::new();
+            let mut known_friends: Vec<Friend> = vec![];
+            let mut known_shared: Vec<FriendComputer> = vec![];
             // Photo downloads started, by username and version, so a failing one waits before another try.
             let mut photo_tried: HashMap<String, Instant> = HashMap::new();
             if api.token.is_some() {
@@ -2498,10 +2518,10 @@ pub fn start(ctx: eframe::egui::Context) -> (mpsc::Sender<Command>, mpsc::Receiv
                 connlog::note("account", "account_fetch", "startup", ms(started));
                 match snapshot {
                     Ok((user,friends,blocked))=>{
-                        signed_owner=Some(user.id.clone());next_owned=Instant::now();me=Some(user.clone());
+                        signed_owner=Some(user.id.clone());next_owned=Instant::now();me=Some(user.clone());known_friends=friends.clone();
                         if let Ok(list)=computers { known=list.clone(); let _=events.send(Event::Owned(list)).await; }
                         let _=events.send(Event::SignedIn{user,friends,blocked,note:String::new()}).await;
-                        if let Ok(list)=shared { friend_tasks.sync(&api,&list,&events,&ctx); let _=events.send(Event::FriendComputers(list)).await; next_friend_computers=Instant::now()+Duration::from_secs(4); }
+                        if let Ok(list)=shared { known_shared=list.clone(); friend_tasks.sync(&api,&list,&events,&ctx); let _=events.send(Event::FriendComputers(list)).await; next_friend_computers=Instant::now()+Duration::from_secs(4); }
                     }
                     Err((status,note))=>{
                         if status==StatusCode::UNAUTHORIZED {api.token=None;let _=vault::forget(CREDENTIAL);forget_known();let _=events.send(Event::SignedOut(note)).await;}
@@ -2514,7 +2534,9 @@ pub fn start(ctx: eframe::egui::Context) -> (mpsc::Sender<Command>, mpsc::Receiv
                                     signed_owner=Some(last.user.id.clone());me=Some(last.user.clone());next_owned=Instant::now()+Duration::from_secs(120);
                                     known=last.computers.clone();
                                     let _=events.send(Event::Owned(last.computers)).await;
-                                    let _=events.send(Event::SignedIn{user:last.user,friends:Vec::new(),blocked:Vec::new(),note:UNREACHABLE.into()}).await;
+                                    known_friends=last.friends.clone();known_shared=last.friend_computers.clone();
+                                    let _=events.send(Event::SignedIn{user:last.user,friends:last.friends,blocked:Vec::new(),note:UNREACHABLE.into()}).await;
+                                    let _=events.send(Event::FriendComputers(last.friend_computers)).await;
                                 }
                                 None=>{let _=events.send(Event::SignedOut(note)).await;}
                             }
@@ -2524,7 +2546,7 @@ pub fn start(ctx: eframe::egui::Context) -> (mpsc::Sender<Command>, mpsc::Receiv
                 ctx.request_repaint();
             }
             loop {
-                if let Some(user)=&me { save_known(user,&known,&mut known_saved); }
+                if let Some(user)=&me { save_known(user,&known,&known_friends,&known_shared,&mut known_saved); }
                 if retry_vault.is_some_and(|at|Instant::now()>=at) {
                     retry_vault=None;
                     if api.token.is_none() {
@@ -2541,10 +2563,10 @@ pub fn start(ctx: eframe::egui::Context) -> (mpsc::Sender<Command>, mpsc::Receiv
                         let (snapshot, computers, shared) = tokio::join!(api.snapshot(), api.computers(), api.friend_computers());
                         match snapshot {
                             Ok((user,friends,blocked))=>{
-                                signed_owner=Some(user.id.clone());next_owned=Instant::now();me=Some(user.clone());
+                                signed_owner=Some(user.id.clone());next_owned=Instant::now();me=Some(user.clone());known_friends=friends.clone();
                                 if let Ok(list)=computers { known=list.clone(); let _=events.send(Event::Owned(list)).await; }
                                 let _=events.send(Event::SignedIn{user,friends,blocked,note:String::new()}).await;
-                                if let Ok(list)=shared { friend_tasks.sync(&api,&list,&events,&ctx); let _=events.send(Event::FriendComputers(list)).await; next_friend_computers=Instant::now()+Duration::from_secs(4); }
+                                if let Ok(list)=shared { known_shared=list.clone(); friend_tasks.sync(&api,&list,&events,&ctx); let _=events.send(Event::FriendComputers(list)).await; next_friend_computers=Instant::now()+Duration::from_secs(4); }
                                 ctx.request_repaint();
                             }
                             Err((StatusCode::UNAUTHORIZED,note))=>{api.token=None;signed_owner=None;me=None;let _=vault::forget(CREDENTIAL);forget_known();let _=events.send(Event::SignedOut(note)).await;}
@@ -2607,6 +2629,11 @@ pub fn start(ctx: eframe::egui::Context) -> (mpsc::Sender<Command>, mpsc::Receiv
                     }
                     if let Some(Command::RequestGuest{computer,permissions})=command {
                         let refused=match api.request_access(&computer.id,&permissions).await {
+                            // The service is down. A computer that knows this device lets it in without it.
+                            Err((status,note)) if status.is_server_error()=>match Grant::without_accounts(&computer) {
+                                Some(grant)=>{let _=events.send(Event::Guest(Guest::Grant(grant))).await;None}
+                                None=>Some((status,note)),
+                            },
                             Ok((id,state,expires_in,kept))=>{
                                 let mut p=PendingGuest{id,computer,permissions:kept,expires:Instant::now()+Duration::from_secs(expires_in.clamp(1,600)),next:Instant::now()+Duration::from_secs(2),approved:false};
                                 if state=="approved" {
@@ -2686,7 +2713,7 @@ pub fn start(ctx: eframe::egui::Context) -> (mpsc::Sender<Command>, mpsc::Receiv
                                     } else {
                                         let note=vault::save(CREDENTIAL,token).err().unwrap_or_default();api.token=Some(token.into());
                                         match api.snapshot().await {
-                                            Ok((user,friends,blocked))=>{signed_owner=Some(user.id.clone());next_owned=Instant::now();me=Some(user.clone());let _=events.send(Event::SignedIn{user,friends,blocked,note}).await;},
+                                            Ok((user,friends,blocked))=>{signed_owner=Some(user.id.clone());next_owned=Instant::now();me=Some(user.clone());known_friends=friends.clone();let _=events.send(Event::SignedIn{user,friends,blocked,note}).await;},
                                             Err((status,note))=>{if status==StatusCode::UNAUTHORIZED{api.token=None;let _=vault::forget(CREDENTIAL);}let _=events.send(Event::Auth{route,result:Err(note)}).await;}
                                         }
                                     }
@@ -2807,7 +2834,7 @@ pub fn start(ctx: eframe::egui::Context) -> (mpsc::Sender<Command>, mpsc::Receiv
                             else {let _=events.send(Event::Message(note)).await;if answering {next_alerts=Instant::now();}}
                         }
                         Ok(note) if api.token.is_some()&&!skip_refresh=>match api.snapshot().await {
-                            Ok((user,friends,blocked))=>{signed_owner=Some(user.id.clone());next_owned=Instant::now();me=Some(user.clone());let _=events.send(Event::SignedIn{user,friends,blocked,note}).await;}
+                            Ok((user,friends,blocked))=>{signed_owner=Some(user.id.clone());next_owned=Instant::now();me=Some(user.clone());known_friends=friends.clone();let _=events.send(Event::SignedIn{user,friends,blocked,note}).await;}
                             Err((status,note))=>{if status==StatusCode::UNAUTHORIZED{api.token=None;let _=vault::forget(CREDENTIAL);let _=events.send(Event::SignedOut(note)).await;}else{let _=events.send(Event::Message(note)).await;}}
                         },_=>{}
                     }
@@ -2836,7 +2863,7 @@ pub fn start(ctx: eframe::egui::Context) -> (mpsc::Sender<Command>, mpsc::Receiv
                     let (shared,own)=tokio::join!(api.friend_computers(),api.computers());
                     if let Ok(list)=own { known=list.clone(); let _=events.send(Event::Owned(list)).await; }
                     match shared {
-                        Ok(list)=>{friend_tasks.sync(&api,&list,&events,&ctx);let _=events.send(Event::FriendComputers(list)).await;}
+                        Ok(list)=>{known_shared=list.clone();friend_tasks.sync(&api,&list,&events,&ctx);let _=events.send(Event::FriendComputers(list)).await;}
                         Err((StatusCode::UNAUTHORIZED,note))=>{api.token=None;signed_owner=None;pending_pair=None;pending_guest=None;let _=vault::forget(CREDENTIAL);let _=events.send(Event::SignedOut(note)).await;}
                         Err(_)=>{}
                     }
@@ -3166,9 +3193,9 @@ mod tests {
             ("GET /v1/friend-computers ", format!(r#"[{{"id":"{pc}","name":"Den PC","platform":"windows","owner":"{id}","owner_handle":"sam"}}]"#)),
             ("POST /v1/requests ", format!(r#"{{"id":"{id}","state":"pending","expires_in":300,"permissions":["view","audio"]}}"#)),
             (&*Box::leak(format!("GET /v1/requests/{id} ").into_boxed_str()), r#"{"state":"approved","approved":"[\"view\"]"}"#.into()),
-            (&*Box::leak(format!("POST /v1/requests/{id}/claim ").into_boxed_str()), r#"{"grant":"g.r.a","expires_at":1,"host":{"pc":"pc-1","relay":"https://relay.example.com","fingerprint":"aa"}}"#.into()),
+            (&*Box::leak(format!("POST /v1/requests/{id}/claim ").into_boxed_str()), r#"{"grant":"g.r.a","expires_at":1,"host":{"pc":"pc-1","relay":"https://relay.example.com","fingerprint":"aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11"}}"#.into()),
             ("POST /v1/devices/relay ", r#"{"server":"turn:turn.example.com:3478","username":"u","credential":"c"}"#.into()),
-            (&*Box::leak(format!("POST /v1/requests/{id}/claim ").into_boxed_str()), r#"{"grant":"g.r.a","expires_at":1,"host":{"pc":"pc-1","relay":"http://evil.example.com","fingerprint":"aa"}}"#.into()),
+            (&*Box::leak(format!("POST /v1/requests/{id}/claim ").into_boxed_str()), r#"{"grant":"g.r.a","expires_at":1,"host":{"pc":"pc-1","relay":"http://evil.example.com","fingerprint":"aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11"}}"#.into()),
         ]);
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             let api = api_for(base);
