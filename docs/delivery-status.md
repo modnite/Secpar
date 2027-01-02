@@ -1819,3 +1819,14 @@ laptop, and without running the finished Quick Sync code of PR 198 on the 8th ge
 tried on real devices: the Android keyboard on a phone (PR 209), the stuck key fix on a bad link (PR 210),
 the path changes of PR 192, the tray menu on Windows 11 (PR 201). Known and accepted: H.264 on Intel Linux
 hosts is softer at 4 and 8 Mbps in the scenes listed in PR 200.
+
+## 2027-01-02: 4.5.0
+
+PRs 214 to 217, built from 344ab1a2 (the same files as main at 4d0f6af8) for Windows, Linux and Android
+(version code 677). Mac stays on 4.4.2.
+
+Compared with 4.4.4 on a Linux client and a Windows host, 18 connections each: no slower to connect, the
+same CPU, encoding time and memory. A phone on another network reached a Windows PC directly. The two
+versions connect to each other both ways. Not tried: updating an installed 4.4.4 on Windows, fast motion,
+bad connections, a 4.5.0 phone with a 4.4.4 PC outside an emulator. Known and accepted: one more round trip
+when connecting through the meeting point.
