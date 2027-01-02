@@ -73,7 +73,7 @@ The phone stores it with the paired PC.
   - The host sends the text frame `ping` every 60 s, and the Worker auto-answers `pong` (hibernation auto-response, no wake-up).
   - The host reconnects with backoff (1, 2, 5, 10, 30 s) whenever its socket drops.
   - A new host socket replaces the old one, and the Worker closes every phone connection of the old one.
-- **Trust:** the agent's own `hello`/token auth runs inside the relay as usual. The Worker sees the agent messages (it's the user's own Cloudflare account).
+- **Trust:** the agent's own `hello`/token auth runs inside the relay as usual. Up to 4.4.4 the Worker can read the agent messages. From 4.5.0 they are sealed between the two devices ("Sealed connections").
 
 ## Sealed connections (cap `seal`)
 Whoever passes a connection along (the Worker, or a computer that introduces) sees only sealed bytes. That includes the stream key in `stream.ready`.
@@ -81,7 +81,7 @@ Whoever passes a connection along (the Worker, or a computer that introduces) se
 - The device starts TLS with the PC's own certificate inside the passed-along WebSocket. Its first message is `{"t":"guest","grant":"","seal":"<base64url, no padding>"}` with the first TLS bytes. The host answers `{"t":"welcome","seal":"<base64url>"}` with its first TLS bytes. After that both send TLS bytes in binary messages of at most 64 KB.
 - Inside TLS are WebSocket frames (RFC 6455) without the HTTP part. The device masks. The agent protocol runs there unchanged.
 - The device accepts only the certificate fingerprint it has from the account or from pairing.
-- A host from before sealed connections answers with an error. The device then connects once more without a seal, and remembers that. Once a certificate has taken a sealed connection, or listed `seal`, it never gets an open one again. So the first contact with an older host is readable for the Worker, as it always was.
+- A host from before sealed connections answers with an error. The device then connects once more without a seal, and remembers that. Once a certificate has taken a sealed connection, or listed `seal`, it never gets an open one again. So the first contact with an older host is readable for the Worker.
 - Cost: one more round trip through the Worker.
 
 ## Ways (cap `intro`)
@@ -211,8 +211,8 @@ The QR PC ID must match the paired response. Neither credential nor full pairing
 URL should be logged. Share the QR/link only with the intended device.
 
 Direct connections still pin the host certificate. Relay pairing uses the same
-TLS-to-Worker trust model as existing relay control: the Worker terminates TLS
-and can read agent messages. The QR fingerprint does not provide end-to-end
+TLS-to-Worker trust model as existing relay control: up to 4.4.4 the Worker
+terminates TLS and can read agent messages. The QR fingerprint does not provide end-to-end
 certificate pinning across that relay. Use a relay operator you trust.
 
 Deployment: install the updated Android client and updated Windows companion;
